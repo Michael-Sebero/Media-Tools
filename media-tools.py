@@ -894,6 +894,157 @@ def view_metadata(filepath: Path):
 
 
 # ============================================================================
+# TOOL 18: CONVERT TO WEBM
+# ============================================================================
+
+def _webm_quality_params(quality_percent: int):
+    """Convert quality percentage to VP9 CRF + target bitrate."""
+    crf = int(63 - (quality_percent / 100.0 * 59))
+    if quality_percent >= 90:
+        bitrate = "2M"
+    elif quality_percent >= 70:
+        bitrate = "1.5M"
+    elif quality_percent >= 50:
+        bitrate = "1M"
+    elif quality_percent >= 30:
+        bitrate = "512k"
+    else:
+        bitrate = "256k"
+    return crf, bitrate
+
+
+def convert_to_webm(files: List[Path], quality_percent: int, output: Path):
+    output.mkdir(exist_ok=True)
+    crf, bitrate = _webm_quality_params(quality_percent)
+    ok, fail = 0, 0
+    for f in files:
+        try:
+            out = output / f"{f.stem}.webm"
+            r = subprocess.run([
+                'ffmpeg',
+                '-i', str(f),
+                '-c:v', 'libvpx-vp9',
+                '-crf', str(crf),
+                '-b:v', bitrate,
+                '-speed', '4',
+                '-tile-columns', '2',
+                '-frame-parallel', '1',
+                '-threads', '0',
+                '-row-mt', '1',
+                '-c:a', 'libopus',
+                '-b:a', '128k',
+                '-y', str(out),
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if r.returncode == 0:
+                in_mb  = f.stat().st_size / 1048576
+                out_mb = out.stat().st_size / 1048576
+                pct    = (in_mb - out_mb) / in_mb * 100 if in_mb else 0
+                print(f"OK {f.name} -> {out.name}  ({in_mb:.1f} MB -> {out_mb:.1f} MB, -{pct:.0f}%)")
+                ok += 1
+            else:
+                print(f"ERR {f.name}")
+                fail += 1
+        except Exception as e:
+            print(f"ERR {f.name}: {e}")
+            fail += 1
+    print(f"\nConverted: {ok} | Failed: {fail}")
+
+
+# ============================================================================
+# TOOL 19: EXTRACT FRAMES
+# ============================================================================
+
+def extract_frames(video_path: Path):
+    output_dir = video_path.parent / "output"
+    output_dir.mkdir(exist_ok=True)
+    output_pattern = str(output_dir / "frame_%06d.png")
+
+    print(f"Extracting frames from: {video_path.name}")
+    print(f"Output dir:             {output_dir}\n")
+
+    r = subprocess.run([
+        'ffmpeg',
+        '-i', str(video_path),
+        '-map', '0:v:0',
+        '-vsync', 'vfr',
+        '-an',
+        '-dn',
+        output_pattern,
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    if r.returncode == 0:
+        frames = list(output_dir.glob("frame_*.png"))
+        print(f"OK  {len(frames)} frame(s) saved to {output_dir}")
+    else:
+        print("ERR ffmpeg returned an error:")
+        print(r.stderr.decode(errors='replace').splitlines()[-1])
+
+
+# ============================================================================
+# TOOL 20: FIND HDR VIDEOS
+# ============================================================================
+
+def _detect_hdr_type(filepath: Path) -> Optional[str]:
+    """Return HDR type string, or None if SDR."""
+    r = subprocess.run([
+        'ffprobe', '-v', 'quiet',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=color_transfer,color_primaries,color_space',
+        '-of', 'default=noprint_wrappers=1:nokey=0',
+        str(filepath),
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    transfer = primaries = ""
+    for line in r.stdout.splitlines():
+        if line.startswith("color_transfer="):
+            transfer = line.split("=", 1)[1].strip()
+        elif line.startswith("color_primaries="):
+            primaries = line.split("=", 1)[1].strip()
+
+    if transfer in ("smpte2084", "bt2020-10", "bt2020-12"):
+        # Check for Dolby Vision side data
+        dv = subprocess.run([
+            'ffprobe', '-v', 'quiet',
+            '-show_entries', 'stream_side_data=side_data_type',
+            '-of', 'default=noprint_wrappers=1',
+            str(filepath),
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if "dolby" in dv.stdout.lower():
+            return "Dolby Vision"
+        return "HDR10"
+    elif transfer == "arib-std-b67":
+        return "HLG (Hybrid Log-Gamma)"
+    elif transfer == "smpte2094-10":
+        return "HDR10+"
+    elif primaries == "bt2020":
+        return "HDR (bt2020 wide gamut)"
+    return None
+
+
+def find_hdr_videos(directory: Path, recursive: bool = False):
+    files = FileScanner.scan_video(directory, recursive)
+    if not files:
+        print("No video files found.")
+        return
+
+    print(f"Scanning {len(files)} video file(s)...\n")
+    found = 0
+    for i, f in enumerate(files, 1):
+        print(f"\rChecking {i}/{len(files)}...", end='', flush=True)
+        try:
+            hdr_type = _detect_hdr_type(f)
+        except Exception:
+            continue
+        if hdr_type:
+            found += 1
+            print(f"\r[HDR FOUND] {hdr_type:<26}  {f.name}")
+            print(f"            {f}")
+
+    print(f"\r{'':60}")  # clear progress line
+    print(f"\nScan complete — {found} HDR file(s) found out of {len(files)} scanned.")
+
+
+# ============================================================================
 # RECOVER DATE
 # Forensic date recovery for files from dead/recovered drives.
 # Renames files as MM-DD-YYYY_originalname.ext using the best date found.
@@ -1676,7 +1827,21 @@ def show_menu(cmds: List[str], sel: int):
 def run_command(cmd: str):
     clear()
     
-    if cmd == "Change Volume":
+    if cmd == "Convert to WebM":
+        if not check_ffmpeg():
+            print("Error: ffmpeg not found")
+        else:
+            p = PathUtils.get_valid_path("File or directory: ")
+            quality = int(UserInput.number("Quality percentage (1-100): ", 1, 100))
+            files = [p] if p.is_file() and MediaExtensions.is_video(p) \
+                    else FileScanner.scan_video(p, False)
+            if files:
+                out = PathUtils.ensure_output_dir(p.parent if p.is_file() else p, "Converted")
+                convert_to_webm(files, quality, out)
+            else:
+                print("No video files found.")
+
+    elif cmd == "Change Volume":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
@@ -1705,10 +1870,25 @@ def run_command(cmd: str):
                 out = PathUtils.ensure_output_dir(d, "Converted")
                 convert_opus(files, lossless, out)
     
+    elif cmd == "Extract Frames":
+        if not check_ffmpeg():
+            print("Error: ffmpeg not found")
+        else:
+            f = PathUtils.get_valid_path("Video file: ")
+            if MediaExtensions.is_video(f):
+                extract_frames(f)
+            else:
+                print("Error: not a recognised video file.")
+
     elif cmd == "Generate Album Sections":
         d = PathUtils.get_valid_path("Directory: ")
         organize_by_disc(d)
     
+    elif cmd == "Find HDR Videos":
+        d = PathUtils.get_valid_path("Directory: ")
+        rec = UserInput.yes_no("Recursive?")
+        find_hdr_videos(d, rec)
+
     elif cmd == "Lossless Separator":
         f = PathUtils.get_valid_path("Lossless album file (.flac/.wav/.ape): ")
         split_lossless_album(f)
@@ -1831,6 +2011,9 @@ def main():
         "Change Volume",
         "Compare Audio",
         "Convert to Opus",
+        "Convert to WebM",
+        "Extract Frames",
+        "Find HDR Videos",
         "Generate Album Sections",
         "Lossless Separator",
         "Mass Crop Images",

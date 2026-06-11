@@ -11,6 +11,8 @@ git clone https://github.com/Michael-Sebero/Media-Tools
 python3 /home/$USER/Media-Tools/media-tools.py
 ```
 
+> **Requires `ffmpeg` and `ffprobe`** to be installed and available in `PATH` for most tools.
+
 ## Compare Audio
 This compares two audio files using a spectrogram during the first 8 minutes or less.
 
@@ -23,6 +25,15 @@ This changes the volume of audio files in a given directory to in a seperate fol
 
 ## Convert to Opus
 This converts all audio files in a given directory to `.opus` in a seperate folder.
+
+## Convert to WebM
+This converts video files in a given directory to `.webm` (VP9/Opus) in a separate folder with adjustable quality.
+
+## Extract Frames
+This extracts every frame from a video file as `.png` images into an output folder.
+
+## Find HDR Videos
+This recursively scans a directory for HDR video files and reports their HDR type (HDR10, Dolby Vision, HLG, HDR10+).
 
 ## Generate Album Sections
 This sorts songs in an album according to their CD metadata.
@@ -42,7 +53,7 @@ This renames files in the directory according to the month, day and year it was 
 ## Remove Audio
 This removes audio from video files in a given directory.
 
-## Remove Audio
+## Remove Metadata
 This removes metadata from video files in a given directory.
 
 ## Rotate Video
