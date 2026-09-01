@@ -9,7 +9,52 @@ from pathlib import Path
 from typing import Optional, Tuple, List, Dict
 from enum import Enum
 
-# Third-party imports
+# Third-party imports (auto-installs any that are missing)
+def _is_installed(module_name: str) -> bool:
+    """Check whether a module is importable without actually importing it into this namespace."""
+    try:
+        __import__(module_name)
+        return True
+    except ImportError:
+        return False
+
+
+def _pip_install(package: str) -> bool:
+    """Install a package with pip3, using --break-system-packages. Returns True on success."""
+    print(f"Missing dependency '{package}' — installing...")
+    try:
+        subprocess.run(
+            ["pip3", "install", "--break-system-packages", package],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f"  Failed to install '{package}': {e.stderr.strip() if e.stderr else e}")
+        return False
+    except FileNotFoundError:
+        print("  pip3 not found on this system; skipping auto-install")
+        return False
+
+
+_REQUIRED_DEPS = [
+    ("PIL", "pillow"),
+    ("mutagen", "mutagen"),
+    ("eyed3", "eyeD3"),
+]
+
+_deps_ok = True
+for _module_name, _package in _REQUIRED_DEPS:
+    if not _is_installed(_module_name):
+        if not _pip_install(_package):
+            _deps_ok = False
+
+if not _deps_ok:
+    print("Error: one or more required libraries could not be installed automatically.")
+    print("Try manually: pip3 install pillow mutagen eyeD3 --break-system-packages")
+    sys.exit(1)
+
 try:
     from PIL import Image, ImageChops
     from mutagen import File as MutagenFile
@@ -22,8 +67,8 @@ try:
     from mutagen.oggvorbis import OggVorbis
     import eyed3
 except ImportError as e:
-    print(f"Error: Missing required library: {e}")
-    print("Install: pip install pillow mutagen eyeD3 --break-system-packages")
+    print(f"Error: Missing required library even after install attempt: {e}")
+    print("Try manually: pip install pillow mutagen eyeD3 --break-system-packages")
     sys.exit(1)
 
 
