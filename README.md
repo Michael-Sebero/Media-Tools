@@ -4,7 +4,7 @@
 ## How to Install
 
 ```
-pip install matplotlib librosa audioread pydub futures mutagen pillow eyed3 tinytag moviepy
+pip install pillow mutagen matplotlib librosa
 
 git clone https://github.com/Michael-Sebero/Media-Tools
 
@@ -13,69 +13,74 @@ python3 /home/$USER/Media-Tools/media-tools.py
 
 > **Requires `ffmpeg` and `ffprobe`** to be installed and available in `PATH` for most tools.
 
-## Compare Audio
+## Add Cover Art
+This adds an image of the user's choice as the cover of `.mp3`, `.flac`, `.m4a`, `.ogg` and `.opus` files in a given directory.
+
+## Change Audio Volume
+This raises or lowers the volume of audio files in a given directory by a percentage and saves them to a separate folder.
+
+## Compare Audio Spectrograms
 This compares two audio files using a spectrogram during the first 8 minutes or less.
 
 <p align="left">
     <img src="https://i.postimg.cc/4dgNCq02/comparison.png" style="width:50%; height:auto;" />
 </p>
 
-## Change Volume
-This changes the volume of audio files in a given directory to in a seperate folder.
+## Convert Audio to Opus
+This converts all audio files in a given directory to `.opus` in a separate folder.
 
-## Convert to Opus
-This converts all audio files in a given directory to `.opus` in a seperate folder.
-
-## Convert to WebM
+## Convert Video to WebM
 This converts video files in a given directory to `.webm` (VP9/Opus) in a separate folder with adjustable quality.
 
-## Extract Frames
-This extracts every frame from a video file as `.png` images into an output folder.
+## Crop Image Borders
+This crops the single-coloured borders of images in a given directory and saves the results to an output folder.
+
+## Detect Playback Sample Rate
+This detects the sample rate of audio which is playing.
+
+## Extract Video Frames
+This extracts every frame from a video file as `.png` images into a `<video name>_frames` folder.
 
 ## Find HDR Videos
 This recursively scans a directory for HDR video files and reports their HDR type (HDR10, Dolby Vision, HLG, HDR10+).
 
-## Generate Album Sections
-This sorts songs in an album according to their CD metadata.
+## Identify Music
+This recognises songs by their sound and fills in a missing title, artist, album, album artist, date, track and disc number. It lists the tags it found and asks before writing them; existing tags are never changed. Genres are not filled in.
 
-## Lossless Separator
-This separates `.flac` and `.ape` files based off of their metadata.
+Requires `fpcalc` (Chromaprint), an internet connection and a free [AcoustID application key](https://acoustid.org/new-application), which is asked for once and stored in `~/.config/media-tools/acoustid-key`. The audio fingerprint and length of each untagged song are sent to acoustid.org, not the audio or the filename.
 
-## Mass Crop Images
-This mass crops images to an output folder.
-
-## Mass Thumbnail
-This adds thumbnails of the user's choice to `.flac` and `.mp3` files in a given directory.
-
-## Recover Date
-This renames files in the directory according to the month, day and year it was minted.
-
-## Remove Audio
+## Remove Audio from Videos
 This removes audio from video files in a given directory.
 
 ## Remove Metadata
-This removes metadata from video files in a given directory.
+This removes metadata from image and video files in a given directory without re-encoding them.
 
-## Rotate Video
-This rotates a video by 90, 180 or 270 degrees depending on the user's choice.
+## Rename Files by Original Date
+This finds the date a file was made and puts it in front of the filename as `MM-DD-YYYY_`.
 
-## Sample Rate Detector
-This detects the sample rate of audio which is playing.
-
-## Scale Image
+## Resize Image
 This scales an image to any given dimension.
 
-## Sort by Album
+## Rotate Videos
+This rotates a video by 90, 180 or 270 degrees depending on the user's choice.
+
+## Sort Album by Disc
+This sorts the songs of an album into one folder per disc, using their disc number tag.
+
+## Sort Media by Resolution
+This organizes media based off their resolution.
+
+## Sort Music by Album
 This organizes songs within a specified directory by creating folders named after their album metadata.
 
-## Sort by Artist
+## Sort Music by Artist
 This organizes songs within a specified directory by creating folders named after their artist and album metadata.
 
-## Sort by Genre
+## Sort Music by Genre
 This organizes songs by their genre, artist and albums associated with the artist.
 
-## Sort by Resolution
-This organizes media based off their resolution.
+## Split Album by CUE Sheet
+This splits a `.flac`, `.wav` or `.ape` album into tagged tracks using its `.cue` file. `.ape` albums become `.flac`.
 
 ## View Metadata
 This displays metadata associated with media files.

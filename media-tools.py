@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
+import base64
+import gzip
+import io
+import itertools
+import json
+import math
 import os
 import sys
 import re
 import shutil
+import struct
 import subprocess
+import tempfile
 import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from collections import Counter
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict
-from enum import Enum
 
 # Third-party imports (auto-installs any that are missing)
 def _is_installed(module_name: str) -> bool:
@@ -20,11 +33,11 @@ def _is_installed(module_name: str) -> bool:
 
 
 def _pip_install(package: str) -> bool:
-    """Install a package with pip3, using --break-system-packages. Returns True on success."""
+    """Install a package with this interpreter's pip, using --break-system-packages. Returns True on success."""
     print(f"Missing dependency '{package}' — installing...")
     try:
         subprocess.run(
-            ["pip3", "install", "--break-system-packages", package],
+            [sys.executable, "-m", "pip", "install", "--break-system-packages", package],
             check=True,
             capture_output=True,
             text=True,
@@ -33,15 +46,14 @@ def _pip_install(package: str) -> bool:
     except subprocess.CalledProcessError as e:
         print(f"  Failed to install '{package}': {e.stderr.strip() if e.stderr else e}")
         return False
-    except FileNotFoundError:
-        print("  pip3 not found on this system; skipping auto-install")
+    except OSError as e:
+        print(f"  Could not run pip: {e}")
         return False
 
 
 _REQUIRED_DEPS = [
     ("PIL", "pillow"),
     ("mutagen", "mutagen"),
-    ("eyed3", "eyeD3"),
 ]
 
 _deps_ok = True
@@ -52,30 +64,27 @@ for _module_name, _package in _REQUIRED_DEPS:
 
 if not _deps_ok:
     print("Error: one or more required libraries could not be installed automatically.")
-    print("Try manually: pip3 install pillow mutagen eyeD3 --break-system-packages")
+    print("Try manually: pip install pillow mutagen --break-system-packages")
     sys.exit(1)
 
 try:
-    from PIL import Image, ImageChops
+    from PIL import Image, ImageChops, ImageOps, ImageSequence
     from mutagen import File as MutagenFile
     from mutagen.flac import FLAC, Picture as FlacPicture
-    from mutagen.mp3 import MP3
+    from mutagen.apev2 import APEv2
+    from mutagen.id3 import ID3, APIC, Frames, ID3NoHeaderError
     from mutagen.easyid3 import EasyID3
-    from mutagen.id3 import ID3, APIC
-    from mutagen.mp4 import MP4
-    from mutagen.oggopus import OggOpus
-    from mutagen.oggvorbis import OggVorbis
-    import eyed3
+    from mutagen.mp4 import MP4, MP4Cover
 except ImportError as e:
     print(f"Error: Missing required library even after install attempt: {e}")
-    print("Try manually: pip install pillow mutagen eyeD3 --break-system-packages")
+    print("Try manually: pip install pillow mutagen --break-system-packages")
     sys.exit(1)
 
 
 class MediaExtensions:
     AUDIO = {'.mp3', '.flac', '.wav', '.m4a', '.ogg', '.opus', '.aac', '.ape'}
     VIDEO = {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v'}
-    IMAGE = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff'}
+    IMAGE = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tif', '.tiff'}
     LOSSLESS_AUDIO = {'.flac', '.wav', '.ape'}
     
     @classmethod
@@ -111,63 +120,80 @@ class PathUtils:
             print("Error: Path not found.")
     
     @staticmethod
+    def get_directory(prompt: str = "Directory: ") -> Path:
+        while True:
+            path = PathUtils.get_valid_path(prompt)
+            if path.is_dir():
+                return path
+            print("Error: Not a directory.")
+    
+    @staticmethod
     def sanitize_filename(name: str) -> str:
-        return re.sub(r'[<>:"/\\|?*]', '_', name)
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip()
+        return name if name.strip('.') else '_'
+    
+    @staticmethod
+    def ensure_unique(path: Path) -> Path:
+        candidate, counter = path, 1
+        while os.path.lexists(candidate):
+            candidate = path.with_name(f"{path.stem}_{counter}{path.suffix}")
+            counter += 1
+        return candidate
+    
+    @staticmethod
+    def output_name(source: Path, files: List[Path], suffix: str) -> str:
+        """Name for a converted file; sources that differ only by extension keep it in the name"""
+        clash = sum(f.stem == source.stem for f in files) > 1
+        return f"{source.stem} ({source.suffix[1:]}){suffix}" if clash else f"{source.stem}{suffix}"
 
 
 class AudioMetadata:
+    # Tag names in formats that mutagen's "easy" interface does not cover (WAV, APE, WMA)
+    OTHER_KEYS = {
+        'artist': ('TPE1', 'Artist', 'Author'),
+        'album': ('TALB', 'Album', 'WM/AlbumTitle'),
+        'albumartist': ('TPE2', 'Album Artist', 'WM/AlbumArtist'),
+        'title': ('TIT2', 'Title'),
+        'genre': ('TCON', 'Genre', 'WM/Genre'),
+        'date': ('TDRC', 'Year', 'WM/Year'),
+        'tracknumber': ('TRCK', 'Track', 'WM/TrackNumber'),
+        'discnumber': ('TPOS', 'Disc', 'WM/PartOfSet'),
+    }
+    
     def __init__(self, filepath: Path):
         self.filepath = filepath
         self.audio = self._load_audio()
     
     def _load_audio(self):
-        ext = self.filepath.suffix.lower()
         try:
-            if ext == '.mp3':
-                return MP3(self.filepath, ID3=EasyID3)
-            elif ext == '.flac':
-                return FLAC(self.filepath)
-            elif ext in {'.m4a', '.mp4'}:
-                return MP4(self.filepath)
-            elif ext == '.opus':
-                return OggOpus(self.filepath)
-            elif ext == '.ogg':
-                return OggVorbis(self.filepath)
-            else:
-                return MutagenFile(self.filepath)
-        except:
+            return MutagenFile(self.filepath, easy=True)
+        except Exception:
             return None
     
     def get(self, field: str, default: Optional[str] = None) -> Optional[str]:
         if not self.audio:
             return default
-        
-        if isinstance(self.audio, MP4):
-            mp4_map = {
-                'artist': '\xa9ART',
-                'album': '\xa9alb',
-                'title': '\xa9nam',
-                'genre': '\xa9gen',
-                'date': '\xa9day',
-                'discnumber': 'disk',
-            }
-            key = mp4_map.get(field, field)
-            if key in self.audio.tags:
-                value = self.audio.tags[key]
-                return str(value[0]) if isinstance(value, list) else str(value)
-            return default
-        
-        if field not in self.audio:
-            return default
-        value = self.audio[field]
-        return str(value[0]) if isinstance(value, list) else str(value)
+        for key in (field, *self.OTHER_KEYS.get(field, ())):
+            try:
+                value = self.audio[key]
+            except (KeyError, ValueError):
+                continue
+            if isinstance(value, list):
+                value = value[0] if value else ''
+            # ID3 and APE values join multiple entries with NUL
+            value = str(value).split('\0')[0].strip()
+            if value:
+                return value
+        return default
 
 
 class FileScanner:
     @staticmethod
     def scan(directory: Path, extensions: set, recursive: bool = False) -> List[Path]:
+        if directory.is_file():
+            return [directory] if directory.suffix.lower() in extensions else []
         pattern = "**/*" if recursive else "*"
-        return [f for f in directory.glob(pattern) if f.is_file() and f.suffix.lower() in extensions]
+        return sorted(f for f in directory.glob(pattern) if f.suffix.lower() in extensions and f.is_file())
     
     @staticmethod
     def scan_audio(directory: Path, recursive: bool = False) -> List[Path]:
@@ -204,10 +230,12 @@ class UserInput:
         while True:
             try:
                 val = float(input(prompt).strip())
-                if min_val and val < min_val:
+                if not math.isfinite(val):
+                    raise ValueError
+                if min_val is not None and val < min_val:
                     print(f"Must be >= {min_val}")
                     continue
-                if max_val and val > max_val:
+                if max_val is not None and val > max_val:
                     print(f"Must be <= {max_val}")
                     continue
                 return val
@@ -216,23 +244,28 @@ class UserInput:
 
 
 def get_key():
-    import termios, tty
+    """Get single keypress from terminal"""
+    import termios
+    import tty
+    
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = sys.stdin.read(1)
-        if ch == '\x1b':
-            ch2 = sys.stdin.read(1)
-            if ch2 == '[':
-                ch3 = sys.stdin.read(1)
-                if ch3 == 'A': return 'UP'
-                elif ch3 == 'B': return 'DOWN'
-        elif ch in '\r\n': return 'ENTER'
-        elif ch == '\x03': return 'CTRL_C'
-        return ch
+        # One read returns a whole escape sequence, so a lone Esc does not block
+        data = os.read(fd, 8)
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    
+    if data in (b'\x1b[A', b'\x1bOA'):
+        return 'UP'
+    if data in (b'\x1b[B', b'\x1bOB'):
+        return 'DOWN'
+    if data[:1] in (b'\r', b'\n'):
+        return 'ENTER'
+    if data[:1] in (b'\x03', b''):  # Ctrl+C or closed terminal
+        return 'CTRL_C'
+    return data.decode(errors='replace')
 
 
 def clear():
@@ -240,11 +273,56 @@ def clear():
 
 
 def check_ffmpeg():
+    return bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
+
+
+def run_ffmpeg(*args, out: Path):
+    """Run ffmpeg, writing out. On failure, delete the partial file and raise ffmpeg's error."""
+    done = False
+    error = ''
     try:
-        subprocess.run(['ffmpeg', '-version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-        return True
-    except:
-        return False
+        r = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *map(str, args), str(out)],
+                           capture_output=True, text=True, errors='replace')
+        done, error = r.returncode == 0, r.stderr.strip()
+    finally:
+        if not done:
+            out.unlink(missing_ok=True)
+    if not done:
+        raise RuntimeError(error.splitlines()[-1] if error else "ffmpeg failed")
+
+
+def ffprobe(filepath: Path, entries: str, *options) -> dict:
+    r = subprocess.run(['ffprobe', '-v', 'error', *options, '-show_entries', entries, '-of', 'json', str(filepath)],
+                       capture_output=True, text=True, errors='replace', timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr.strip().splitlines() or ["ffprobe failed"])[-1])
+    return json.loads(r.stdout or '{}')
+
+
+# libopus rejects "side" surround layouts, so map each source to the nearest layout it accepts
+OPUS_LAYOUTS = 'aformat=channel_layouts=mono|stereo|3.0|quad|5.0|5.1|6.1|7.1'
+
+
+def _codec_args(filepath: Path) -> List[str]:
+    """Encoder settings that match the source codec, bit rate and bit depth."""
+    info = ffprobe(filepath, 'stream=codec_name,sample_fmt,channels,bit_rate:format=bit_rate', '-select_streams', 'a:0')
+    if not info.get('streams'):
+        raise RuntimeError("no audio stream")
+    stream = info['streams'][0]
+    codec = stream.get('codec_name', '')
+    if codec.startswith('pcm_'):
+        return ['-c:a', codec]
+    if codec in ('flac', 'alac') and 'sample_fmt' in stream:
+        return ['-c:a', codec, '-sample_fmt', stream['sample_fmt']]
+    encoders = {'mp3': 'libmp3lame', 'opus': 'libopus', 'vorbis': 'libvorbis', 'aac': 'aac'}
+    args = ['-c:a', encoders[codec]] if codec in encoders else []
+    bit_rate = stream.get('bit_rate') or info.get('format', {}).get('bit_rate')
+    if bit_rate and codec != 'ape':
+        bit_rate = int(bit_rate)
+        if codec == 'opus':
+            bit_rate = min(bit_rate, 256000 * stream.get('channels', 2))
+        args += ['-b:a', str(bit_rate)]
+    return args
 
 
 # ============================================================================
@@ -354,7 +432,7 @@ class MusicOrganizer:
 
 
 # ============================================================================
-# TOOL 4: GENERATE ALBUM SECTIONS (BY DISC)
+# TOOL 4: SORT ALBUM BY DISC
 # ============================================================================
 
 def organize_by_disc(directory: Path):
@@ -391,23 +469,25 @@ def organize_by_disc(directory: Path):
 
 
 # ============================================================================
-# TOOL 5: CHANGE VOLUME
+# TOOL 5: CHANGE AUDIO VOLUME
 # ============================================================================
 
-def adjust_volume(files: List[Path], db: float, output: Path):
+def adjust_volume(files: List[Path], percent: float, output: Path):
+    """Scale the amplitude by a signed percentage: -50 halves it, 100 doubles it."""
     output.mkdir(exist_ok=True)
+    factor = 1 + percent / 100
     ok, fail = 0, 0
     for f in files:
         try:
-            out = output / f.name
-            r = subprocess.run(['ffmpeg', '-i', str(f), '-af', f'volume={db}dB', '-y', str(out)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if r.returncode == 0:
-                print(f"OK {f.name} ({db:+.1f} dB)")
-                ok += 1
-            else:
-                print(f"ERR {f.name}")
-                fail += 1
+            ext = f.suffix.lower()
+            # ffmpeg cannot write APE, so those become FLAC
+            out = output / (PathUtils.output_name(f, files, '.flac') if ext == '.ape' else f.name)
+            codec = ['-c:a', 'flac'] if ext == '.ape' else _codec_args(f)
+            cover = ['-map', '0:v?', '-c:v', 'copy', '-disposition:v', 'attached_pic'] \
+                    if ext in {'.mp3', '.flac', '.m4a'} else []
+            run_ffmpeg('-i', f, '-map', '0:a:0', *cover, '-af', f'volume={factor:.6f}', *codec, out=out)
+            print(f"OK {f.name} ({percent:+g}%)")
+            ok += 1
         except Exception as e:
             print(f"ERR {f.name}: {e}")
             fail += 1
@@ -415,7 +495,7 @@ def adjust_volume(files: List[Path], db: float, output: Path):
 
 
 # ============================================================================
-# TOOL 6: COMPARE AUDIO (SPECTROGRAMS)
+# TOOL 6: COMPARE AUDIO SPECTROGRAMS
 # ============================================================================
 
 def compare_audio_spectrograms(file1: Path, file2: Path):
@@ -440,9 +520,11 @@ def compare_audio_spectrograms(file1: Path, file2: Path):
         
         for i, (filepath, ax) in enumerate(zip([file1, file2], axs)):
             try:
-                y, sr = librosa.load(str(filepath), duration=8*60)
-                D = librosa.amplitude_to_db(np.abs(librosa.stft(y)), ref=np.max)
-                img = librosa.display.specshow(D, sr=sr, x_axis='time', y_axis='log', ax=ax)
+                # Keep the native rate: librosa's default of 22050 Hz hides everything above 11 kHz
+                y, sr = librosa.load(str(filepath), sr=None, duration=8*60)
+                hop = max(512, len(y) // 4000)
+                D = librosa.amplitude_to_db(np.abs(librosa.stft(y, hop_length=hop)), ref=np.max)
+                img = librosa.display.specshow(D, sr=sr, hop_length=hop, x_axis='time', y_axis='log', ax=ax)
                 ax.set_title(filepath.name)
                 plt.colorbar(img, ax=ax, format="%+2.0f dB")
             except Exception as e:
@@ -465,24 +547,29 @@ def compare_audio_spectrograms(file1: Path, file2: Path):
 
 
 # ============================================================================
-# TOOL 7: CONVERT TO OPUS
+# TOOL 7: CONVERT AUDIO TO OPUS
 # ============================================================================
 
 def convert_opus(files: List[Path], lossless: bool, output: Path):
     output.mkdir(exist_ok=True)
-    bitrate = 448 if lossless else 320
+    target = 448 if lossless else 320
+    files = [f for f in files if f.suffix.lower() != '.opus']
+    if not files:
+        print("Nothing to convert: all files are already Opus.")
+        return
     ok, fail = 0, 0
     for f in files:
         try:
-            out = output / f"{f.stem}.opus"
-            r = subprocess.run(['ffmpeg', '-i', str(f), '-c:a', 'libopus', '-b:a', f'{bitrate}k',
-                              '-vbr', 'on', '-y', str(out)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if r.returncode == 0:
-                print(f"OK {f.name} -> {out.name} ({bitrate}k)")
-                ok += 1
-            else:
-                fail += 1
+            streams = ffprobe(f, 'stream=channels', '-select_streams', 'a:0').get('streams')
+            if not streams:
+                raise RuntimeError("no audio stream")
+            # libopus accepts at most 256 kbit/s per channel
+            bitrate = min(target, 256 * streams[0]['channels'])
+            out = output / PathUtils.output_name(f, files, '.opus')
+            run_ffmpeg('-i', f, '-map', '0:a:0', '-af', OPUS_LAYOUTS, '-c:a', 'libopus',
+                       '-b:a', f'{bitrate}k', '-vbr', 'on', out=out)
+            print(f"OK {f.name} -> {out.name} ({bitrate}k)")
+            ok += 1
         except Exception as e:
             print(f"ERR {f.name}: {e}")
             fail += 1
@@ -490,7 +577,7 @@ def convert_opus(files: List[Path], lossless: bool, output: Path):
 
 
 # ============================================================================
-# TOOL 8: LOSSLESS SEPARATOR (CUE SPLITTER)
+# TOOL 8: SPLIT ALBUM BY CUE SHEET
 # ============================================================================
 
 def split_lossless_album(filepath: Path):
@@ -526,52 +613,50 @@ def split_lossless_album(filepath: Path):
         print(f"No CUE file found: {base_name}.cue")
         return
     
-    output_dir = filepath.parent / base_name
-    output_dir.mkdir(exist_ok=True)
-
     print(f"Splitting {filepath.name} using {cue_file.name}...")
 
     tracks = _parse_cue(cue_file)
-    if not tracks:
-        print("ERR Could not parse any tracks from CUE file.")
+    
+    # A CUE sheet can cover several audio files; use the tracks that belong to this one
+    if len({t['file'] for t in tracks}) > 1:
+        tracks = [t for t in tracks if Path(t['file'].replace('\\', '/')).stem.lower() == base_name.lower()]
+    if not any(t['audio'] for t in tracks):
+        print("ERR Could not find any audio tracks for this file in the CUE sheet.")
         return
+
+    ext = filepath.suffix.lower()
+    if ext == '.wav':
+        codec = _codec_args(filepath)
+    else:
+        # APE cannot be written by ffmpeg, so it becomes FLAC. Re-encoding rather than copying
+        # gives each track its own sample count, so players show the right duration.
+        ext = '.flac'
+        codec = ['-c:a', 'flac', '-compression_level', '0', '-map', '0:v?', '-c:v', 'copy',
+                 '-disposition:v', 'attached_pic']
+
+    output_dir = filepath.parent / base_name
+    output_dir.mkdir(exist_ok=True)
 
     ok, fail = 0, 0
     for i, track in enumerate(tracks):
-        num    = track['number']
-        title  = PathUtils.sanitize_filename(track.get('title', f'Track {num}'))
-        start  = track['start']
-        end    = tracks[i + 1]['start'] if i + 1 < len(tracks) else None
-        ext    = filepath.suffix.lower()
-        out    = output_dir / f"{num:02d} - {title}{ext}"
-
-        # Input-side -ss: ffmpeg seeks before opening the file, so output
-        # timestamps start at 0 instead of retaining the album position.
-        # Use -t (duration) instead of -to (absolute end) for the same reason.
-        duration = (end - start) if end is not None else None
-        cmd = ['ffmpeg', '-y', '-ss', str(start), '-i', str(filepath)]
-        if duration is not None:
-            cmd += ['-t', str(duration)]
-        # Re-encode instead of stream-copy so ffmpeg writes a fresh STREAMINFO
-        # block with the correct total_samples for this segment. With -c copy the
-        # original album's sample count is preserved verbatim, making players show
-        # the full album duration regardless of actual content length.
-        # FLAC is lossless at any compression level; 0 is fastest.
-        if ext == '.flac':
-            cmd += ['-c:a', 'flac', '-compression_level', '0', str(out)]
-        elif ext == '.wav':
-            cmd += ['-c:a', 'pcm_s16le', str(out)]
-        else:
-            # APE and others: transcode to FLAC (APE muxing in ffmpeg is unreliable)
-            out = out.with_suffix('.flac')
-            cmd += ['-c:a', 'flac', '-compression_level', '0', str(out)]
-
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode == 0:
+        if not track['audio']:
+            continue
+        num = track['number']
+        out = output_dir / f"{num:02d} - {PathUtils.sanitize_filename(track['tags']['title'])}{ext}"
+        try:
+            if 'start' not in track:
+                raise ValueError("no INDEX 01 in the CUE sheet")
+            # -ss before -i makes output timestamps start at 0, so the end is given as a duration
+            seek = ['-ss', track['start']]
+            end = next((t['start'] for t in tracks[i + 1:] if 'start' in t), None)
+            if end is not None:
+                seek += ['-t', end - track['start']]
+            tags = [arg for key, value in track['tags'].items() for arg in ('-metadata', f'{key}={value}')]
+            run_ffmpeg(*seek, '-i', filepath, '-map', '0:a:0', *codec, *tags, '-metadata', 'cuesheet=', out=out)
             print(f"OK  {out.name}")
             ok += 1
-        else:
-            print(f"ERR Track {num}: {result.stderr.decode(errors='replace').splitlines()[-1]}")
+        except Exception as e:
+            print(f"ERR Track {num}: {e}")
             fail += 1
 
     print(f"\nSplit: {ok} | Failed: {fail}")
@@ -579,10 +664,7 @@ def split_lossless_album(filepath: Path):
 
 
 def _parse_cue(cue_file: Path) -> List[Dict]:
-    """Parse a CUE sheet and return a list of track dicts with start times in seconds."""
-    tracks = []
-    current: Dict = {}
-
+    """Parse a CUE sheet into track dicts with their source file, start time in seconds and tags."""
     # CUE files are often latin-1 encoded
     for encoding in ('utf-8-sig', 'latin-1'):
         try:
@@ -590,70 +672,120 @@ def _parse_cue(cue_file: Path) -> List[Dict]:
             break
         except UnicodeDecodeError:
             continue
-    else:
-        return []
+
+    tracks: List[Dict] = []
+    album: Dict[str, str] = {}
+    source = ''
+    fields = {'TITLE': ('album', 'title'), 'PERFORMER': ('album_artist', 'artist'),
+              'REM DATE': ('date', 'date'), 'REM GENRE': ('genre', 'genre'), 'ISRC': ('', 'isrc')}
 
     for line in text.splitlines():
         line = line.strip()
-        if line.upper().startswith('TRACK '):
-            if 'number' in current:
-                tracks.append(current)
-            parts = line.split()
-            current = {'number': int(parts[1])}
-        elif line.upper().startswith('TITLE '):
-            title = re.sub(r'^TITLE\s+"?|"?$', '', line, flags=re.IGNORECASE).strip().strip('"')
-            current['title'] = title
-        elif line.upper().startswith('INDEX 01 '):
-            # Format: MM:SS:FF  (FF = frames, 75 per second)
-            timestamp = line.split()[-1]
-            mm, ss, ff = (int(x) for x in timestamp.split(':'))
-            current['start'] = mm * 60 + ss + ff / 75.0
+        if m := re.match(r'FILE\s+(?:"(.*)"|(\S+))', line, re.IGNORECASE):
+            source = m.group(1) or m.group(2)
+        elif m := re.match(r'TRACK\s+(\d+)\s+(\S+)', line, re.IGNORECASE):
+            tracks.append({'number': int(m.group(1)), 'audio': m.group(2).upper() == 'AUDIO',
+                           'file': source, 'tags': {}})
+        elif m := re.match(r'(TITLE|PERFORMER|ISRC|REM\s+DATE|REM\s+GENRE)\s+(.+)', line, re.IGNORECASE):
+            album_key, track_key = fields[re.sub(r'\s+', ' ', m.group(1).upper())]
+            value = m.group(2).strip().strip('"').strip()
+            if value:
+                (tracks[-1]['tags'] if tracks else album)[track_key if tracks else album_key] = value
+        elif tracks and (m := re.match(r'INDEX\s+01\s+(\d+):(\d+):(\d+)', line, re.IGNORECASE)):
+            # MM:SS:FF, with 75 frames per second
+            mm, ss, ff = map(int, m.groups())
+            tracks[-1]['start'] = mm * 60 + ss + ff / 75.0
+            tracks[-1]['file'] = source
 
-    if 'number' in current:
-        tracks.append(current)
-
+    for track in tracks:
+        tags = {'title': f"Track {track['number']}", **album, **track['tags'], 'track': str(track['number'])}
+        if 'artist' not in tags and 'album_artist' in tags:
+            tags['artist'] = tags['album_artist']
+        track['tags'] = tags
     return tracks
 
 
 # ============================================================================
-# TOOL 9: MASS THUMBNAIL
+# TOOL 9: ADD COVER ART
 # ============================================================================
 
+COVER_EXTS = {'.mp3', '.flac', '.m4a', '.opus', '.ogg'}
+
+
+def _load_cover(thumb: Path) -> FlacPicture:
+    """Read an image as front-cover art, converting anything but JPEG and PNG to JPEG."""
+    data = thumb.read_bytes()
+    with Image.open(thumb) as img:
+        fmt, size = img.format, img.size
+        if fmt not in ('JPEG', 'PNG'):
+            buffer = io.BytesIO()
+            img.convert('RGB').save(buffer, 'JPEG', quality=95)
+            data, fmt = buffer.getvalue(), 'JPEG'
+    pic = FlacPicture()
+    pic.type = 3
+    pic.mime = f'image/{fmt.lower()}'
+    pic.width, pic.height = size
+    pic.depth = 24
+    pic.data = data
+    return pic
+
+
+def _set_cover(f: Path, pic: FlacPicture):
+    """Replace the front cover of an audio file, leaving its other pictures and tags alone."""
+    ext = f.suffix.lower()
+    if ext == '.mp3':
+        try:
+            tags = ID3(f)
+            version = 4 if tags.version[1] == 4 else 3
+        except ID3NoHeaderError:
+            tags, version = ID3(), 3
+        others = [p for p in tags.getall('APIC') if p.type != 3]
+        cover = APIC(encoding=0, mime=pic.mime, type=3, desc='Cover', data=pic.data)
+        tags.setall('APIC', others + [cover])
+        if version == 3:
+            tags.update_to_v23()
+        tags.save(f, v2_version=version)
+    elif ext == '.flac':
+        audio = FLAC(f)
+        others = [p for p in audio.pictures if p.type != 3]
+        audio.clear_pictures()
+        for picture in others + [pic]:
+            audio.add_picture(picture)
+        audio.save()
+    elif ext == '.m4a':
+        audio = MP4(f)
+        kind = MP4Cover.FORMAT_PNG if pic.mime == 'image/png' else MP4Cover.FORMAT_JPEG
+        audio['covr'] = [MP4Cover(pic.data, imageformat=kind)]
+        audio.save()
+    else:
+        audio = MutagenFile(f)
+        others = [p for p in audio.get('metadata_block_picture', [])
+                  if FlacPicture(base64.b64decode(p)).type != 3]
+        audio['metadata_block_picture'] = others + [base64.b64encode(pic.write()).decode('ascii')]
+        audio.save()
+
+
 def add_thumbnails(files: List[Path], thumb: Path):
-    with open(thumb, 'rb') as img:
-        data = img.read()
-    mime = 'image/jpeg' if thumb.suffix.lower() in {'.jpg', '.jpeg'} else 'image/png'
-    ok, fail = 0, 0
+    pic = _load_cover(thumb)
+    ok, fail, skipped = 0, 0, 0
     
     for f in files:
+        if f.suffix.lower() not in COVER_EXTS:
+            print(f"SKIP {f.name} (covers are not supported in {f.suffix.lower()})")
+            skipped += 1
+            continue
         try:
-            ext = f.suffix.lower()
-            if ext == '.mp3':
-                audio = eyed3.load(f)
-                if not audio.tag:
-                    audio.initTag()
-                audio.tag.images.set(3, data, mime)
-                audio.tag.save()
-                print(f"OK {f.name}")
-                ok += 1
-            elif ext == '.flac':
-                audio = FLAC(f)
-                pic = FlacPicture()
-                pic.type = 3
-                pic.mime = mime
-                pic.data = data
-                audio.add_picture(pic)
-                audio.save()
-                print(f"OK {f.name}")
-                ok += 1
+            _set_cover(f, pic)
+            print(f"OK {f.name}")
+            ok += 1
         except Exception as e:
             print(f"ERR {f.name}: {e}")
             fail += 1
-    print(f"\nProcessed: {ok} | Failed: {fail}")
+    print(f"\nProcessed: {ok} | Skipped: {skipped} | Failed: {fail}")
 
 
 # ============================================================================
-# TOOL 10: REMOVE AUDIO FROM VIDEO
+# TOOL 10: REMOVE AUDIO FROM VIDEOS
 # ============================================================================
 
 def remove_video_audio(files: List[Path], output: Path):
@@ -661,15 +793,11 @@ def remove_video_audio(files: List[Path], output: Path):
     ok, fail = 0, 0
     for f in files:
         try:
-            out = output / f.name
-            r = subprocess.run(['ffmpeg', '-i', str(f), '-c', 'copy', '-an', '-y', str(out)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if r.returncode == 0:
-                print(f"OK {f.name}")
-                ok += 1
-            else:
-                fail += 1
-        except:
+            run_ffmpeg('-i', f, '-map', '0:v', '-map', '0:s?', '-map', '0:t?', '-c', 'copy', out=output / f.name)
+            print(f"OK {f.name}")
+            ok += 1
+        except Exception as e:
+            print(f"ERR {f.name}: {e}")
             fail += 1
     print(f"\nProcessed: {ok} | Failed: {fail}")
 
@@ -678,25 +806,225 @@ def remove_video_audio(files: List[Path], output: Path):
 # TOOL 11: REMOVE METADATA
 # ============================================================================
 
+def _orientation_exif(orientation: int) -> bytes:
+    """A minimal EXIF block that holds only the orientation, so photos stay upright."""
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    return exif.tobytes()
+
+
+def _strip_jpeg(data: bytes, orientation: int) -> bytes:
+    """Drop EXIF, XMP, IPTC, comments and trailing data; the compressed image is copied as is."""
+    out = bytearray(b'\xff\xd8')
+    exif = _orientation_exif(orientation) if orientation != 1 else b''
+    exif = b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif if exif else b''
+    i = 2
+    while True:
+        while data[i:i+2] == b'\xff\xff':
+            i += 1
+        if data[i] != 0xFF:
+            raise ValueError("damaged JPEG")
+        marker = data[i+1]
+        if marker != 0xE0 and exif:
+            out += exif
+            exif = b''
+        if marker == 0xD9:
+            return bytes(out + b'\xff\xd9')
+        end = i + 2 + struct.unpack_from('>H', data, i + 2)[0]
+        body = data[i+4:end]
+        if marker == 0xDA:
+            # Compressed data runs to the next marker that is not a stuffed byte or a restart
+            end = re.compile(rb'\xff[^\x00\xd0-\xd7\xff]').search(data, end).start()
+        keep = {0xE0: body.startswith(b'JFIF\0'), 0xE2: body.startswith(b'ICC_PROFILE\0'),
+                0xEE: body.startswith(b'Adobe')}
+        if keep.get(marker, not (0xE0 <= marker <= 0xEF or marker == 0xFE)):
+            out += data[i:end]
+        i = end
+
+
+def _strip_png(data: bytes, orientation: int) -> bytes:
+    """Drop text, EXIF, time and provenance chunks; image data is copied as is."""
+    out = bytearray(data[:8])
+    i = 8
+    while True:
+        length, kind = struct.unpack_from('>I4s', data, i)
+        end = i + 12 + length
+        if end > len(data):
+            raise ValueError("damaged PNG")
+        if kind not in (b'tEXt', b'zTXt', b'iTXt', b'eXIf', b'tIME', b'caBX'):
+            out += data[i:end]
+        if kind == b'IHDR' and orientation != 1:
+            chunk = b'eXIf' + _orientation_exif(orientation).removeprefix(b'Exif\0\0')
+            out += struct.pack('>I', len(chunk) - 4) + chunk + struct.pack('>I', zlib.crc32(chunk))
+        if kind == b'IEND':
+            return bytes(out)
+        i = end
+
+
+def _strip_webp(data: bytes, orientation: int) -> bytes:
+    """Drop EXIF and XMP chunks and clear their flags; image data is copied as is."""
+    out = bytearray()
+    exif = _orientation_exif(orientation) if orientation != 1 else b''
+    i, total = 12, 8 + struct.unpack_from('<I', data, 4)[0]
+    while i + 8 <= min(total, len(data)):
+        kind, length = struct.unpack_from('<4sI', data, i)
+        chunk = bytearray(data[i:i + 8 + length + length % 2])
+        if kind == b'VP8X':
+            chunk[8] = chunk[8] & ~0x0C | (0x08 if exif else 0)
+        if kind not in (b'EXIF', b'XMP '):
+            out += chunk
+        i += 8 + length + length % 2
+    if exif:
+        out += b'EXIF' + struct.pack('<I', len(exif)) + exif + b'\0' * (len(exif) % 2)
+    return b'RIFF' + struct.pack('<I', len(out) + 4) + b'WEBP' + bytes(out)
+
+
+def _strip_gif(data: bytes, orientation: int) -> bytes:
+    """Drop comments and XMP; frames, timing and looping are copied as is."""
+    def skip_blocks(i: int) -> int:
+        while data[i]:
+            i += data[i] + 1
+        return i + 1
+
+    def table_size(flags: int) -> int:
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    i = 13 + table_size(data[10])
+    out = bytearray(data[:i])
+    while data[i] != 0x3B:
+        start = i
+        if data[i] == 0x2C:
+            i = skip_blocks(i + 11 + table_size(data[i+9]))
+            keep = True
+        elif data[i] == 0x21:
+            label, name = data[i+1], data[i+3:i+14]
+            i = skip_blocks(i + 2)
+            keep = label != 0xFE and (label != 0xFF or name in (b'NETSCAPE2.0', b'ANIMEXTS1.0', b'ICCRGBG1012'))
+        else:
+            raise ValueError("damaged GIF")
+        if keep:
+            out += data[start:i]
+    return bytes(out + b'\x3b')
+
+
+def _strip_tiff(data: bytes, orientation: int) -> bytes:
+    """Rewrite every page with only the tags that the image needs, using lossless compression."""
+    pages = []
+    with Image.open(io.BytesIO(data)) as img:
+        for page in ImageSequence.Iterator(img):
+            if max(page.tag_v2.get(258, (1,))) > 8 and len(page.getbands()) > 1:
+                raise ValueError("TIFF with more than 8 bits per colour channel is not supported")
+            info = {key: page.info[key] for key in ('icc_profile', 'dpi') if key in page.info}
+            compression = {'raw': None, 'group3': 'group3', 'group4': 'group4', 'packbits': 'packbits',
+                           'tiff_lzw': 'tiff_lzw'}.get(page.info.get('compression', 'raw'), 'tiff_adobe_deflate')
+            page = page.copy()
+            page.info = info
+            page.encoderinfo = {'compression': compression, **info}
+            pages.append(page)
+    options = dict(pages[0].encoderinfo)
+    if orientation != 1:
+        options['tiffinfo'] = {0x0112: orientation}
+    buffer = io.BytesIO()
+    pages[0].save(buffer, 'TIFF', save_all=True, append_images=pages[1:], **options)
+    return buffer.getvalue()
+
+
+def _frames(data: bytes, first_only: bool):
+    with Image.open(io.BytesIO(data)) as img:
+        for frame in ImageSequence.Iterator(img):
+            yield frame.size, frame.convert('RGBA').tobytes() if frame.mode in ('P', 'PA') else frame.tobytes()
+            if first_only:
+                return
+
+
+def _replace_file(f: Path, temp: Path):
+    """Move a finished temp file over the original, keeping its permissions."""
+    shutil.copymode(f, temp)
+    os.replace(temp, f)
+
+
+def _temp_beside(f: Path) -> Path:
+    fd, name = tempfile.mkstemp(dir=f.parent, prefix='.media-tools-', suffix=f.suffix)
+    os.close(fd)
+    return Path(name)
+
+
+def _clean_image(f: Path):
+    """Strip an image's metadata without re-encoding it. The file is only replaced if the pixels match."""
+    data = f.read_bytes()
+    with Image.open(io.BytesIO(data)) as img:
+        fmt = img.format
+        orientation = img.getexif().get(0x0112, 1)
+    if orientation not in range(1, 9):
+        orientation = 1
+    if fmt == 'BMP':
+        return
+    strippers = {'JPEG': _strip_jpeg, 'MPO': _strip_jpeg, 'PNG': _strip_png, 'WEBP': _strip_webp,
+                 'GIF': _strip_gif, 'TIFF': _strip_tiff}
+    if fmt not in strippers:
+        raise ValueError(f"{fmt} images are not supported")
+    try:
+        clean = strippers[fmt](data, orientation)
+    except (IndexError, AttributeError, struct.error):
+        raise ValueError(f"damaged {fmt}") from None
+
+    first_only = fmt == 'MPO'
+    for before, after in itertools.zip_longest(_frames(data, first_only), _frames(clean, first_only)):
+        if before != after:
+            raise ValueError("cleaned copy does not match the original, file left unchanged")
+
+    temp = _temp_beside(f)
+    try:
+        temp.write_bytes(clean)
+        _replace_file(f, temp)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _clean_video(f: Path):
+    """Rewrite a video's container without its metadata; streams are copied, not re-encoded."""
+    entries = 'stream=index,codec_type:stream_tags=language,filename,mimetype:' \
+              'stream_disposition=attached_pic:format=duration'
+    before = ffprobe(f, entries)
+    # Cover pictures and data streams (GPS tracks, for example) are left out
+    kept = [s for s in before.get('streams', [])
+            if s.get('codec_type') in ('video', 'audio', 'subtitle', 'attachment')
+            and not s.get('disposition', {}).get('attached_pic')]
+    if not kept:
+        raise RuntimeError("no video or audio streams")
+
+    args = ['-i', f]
+    for stream in kept:
+        args += ['-map', f"0:{stream['index']}"]
+    args += ['-c', 'copy', '-map_metadata', '-1', '-fflags', '+bitexact']
+    for number, stream in enumerate(kept):
+        for key, value in stream.get('tags', {}).items():
+            args += [f'-metadata:s:{number}', f'{key.lower()}={value}']
+    if f.suffix.lower() in {'.mp4', '.m4v', '.mov'}:
+        args += ['-movflags', '+faststart']
+
+    temp = _temp_beside(f)
+    try:
+        run_ffmpeg(*args, out=temp)
+        after = ffprobe(temp, entries)
+        durations = [float(info.get('format', {}).get('duration', 0)) for info in (before, after)]
+        if len(after.get('streams', [])) != len(kept) or abs(durations[0] - durations[1]) > 1:
+            raise RuntimeError("cleaned copy does not match the original, file left unchanged")
+        _replace_file(f, temp)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def remove_metadata(files: List[Path]):
     ok, fail = 0, 0
     for f in files:
         try:
             if MediaExtensions.is_image(f):
-                with Image.open(f) as img:
-                    data = list(img.getdata())
-                    clean = Image.new(img.mode, img.size)
-                    clean.putdata(data)
-                    clean.save(f, format=img.format)
-                print(f"OK {f.name}")
-                ok += 1
-            elif MediaExtensions.is_video(f):
-                media = MutagenFile(f)
-                if media:
-                    media.delete()
-                    media.save()
-                print(f"OK {f.name}")
-                ok += 1
+                _clean_image(f)
+            else:
+                _clean_video(f)
+            print(f"OK {f.name}")
+            ok += 1
         except Exception as e:
             print(f"ERR {f.name}: {e}")
             fail += 1
@@ -704,7 +1032,7 @@ def remove_metadata(files: List[Path]):
 
 
 # ============================================================================
-# TOOL 12: ROTATE VIDEO
+# TOOL 12: ROTATE VIDEOS
 # ============================================================================
 
 def rotate_videos(files: List[Path], mode: str, output: Path):
@@ -725,34 +1053,41 @@ def rotate_videos(files: List[Path], mode: str, output: Path):
     ok, fail = 0, 0
     for f in files:
         try:
-            out = output / f"{prefix}_{f.name}"
-            r = subprocess.run(
-                ['ffmpeg', '-i', str(f), '-vf', vf, '-c:a', 'copy', '-y', str(out)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            if r.returncode == 0:
-                print(f"OK {f.name} ({label})")
-                ok += 1
+            ext = f.suffix.lower()
+            if ext == '.webm':
+                quality = ['-c:v', 'libvpx-vp9', '-crf', '24', '-b:v', '0', '-row-mt', '1']
+            elif ext in {'.avi', '.wmv', '.flv'}:
+                quality = ['-q:v', '3']
             else:
-                fail += 1
-        except:
+                quality = ['-c:v', 'libx264', '-crf', '18']
+            run_ffmpeg('-i', f, '-map', '0:V:0', '-map', '0:a?', '-map', '0:s?', '-vf', vf, *quality,
+                       '-c:a', 'copy', '-c:s', 'copy', out=output / f"{prefix}_{f.name}")
+            print(f"OK {f.name} ({label})")
+            ok += 1
+        except Exception as e:
+            print(f"ERR {f.name}: {e}")
             fail += 1
     print(f"\nProcessed: {ok} | Failed: {fail}")
 
 
 # ============================================================================
-# TOOL 13: SAMPLE RATE DETECTOR
+# TOOL 13: DETECT PLAYBACK SAMPLE RATE
 # ============================================================================
 
 def monitor_sample_rate():
     print("Monitoring audio sample rate (Ctrl+C to stop)...")
-    print("Note: This requires PulseAudio")
+    print("Note: This requires PulseAudio or PipeWire")
+    
+    if not shutil.which('pactl'):
+        print("Error: pactl not found")
+        return
     
     try:
         while True:
             try:
                 result = subprocess.run(['pactl', 'list', 'sink-inputs'],
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                      env={**os.environ, 'LC_ALL': 'C'})
                 
                 for line in result.stdout.splitlines():
                     if 'Sample Specification' in line:
@@ -760,10 +1095,10 @@ def monitor_sample_rate():
                         parts = spec.split()
                         if len(parts) > 2:
                             rate = parts[2].replace("Hz", "")
-                            print(f"\rCurrent sample rate: {rate} Hz", end='', flush=True)
+                            print(f"\r{f'Current sample rate: {rate} Hz':<40}", end='', flush=True)
                             break
                 else:
-                    print("\rNo audio stream detected", end='', flush=True)
+                    print(f"\r{'No audio stream detected':<40}", end='', flush=True)
                 
                 time.sleep(1)
             except Exception as e:
@@ -774,38 +1109,53 @@ def monitor_sample_rate():
 
 
 # ============================================================================
-# TOOL 14: SCALE IMAGE
+# TOOL 14: RESIZE IMAGE
 # ============================================================================
 
-def scale_image(input_path: Path, output: Path, w: int, h: int, mode: str):
-    with Image.open(input_path) as img:
+def _save_image(img: Image.Image, output: Path, source: Image.Image):
+    """Save an edited image at high quality, keeping the source's colour profile and EXIF."""
+    options = {}
+    if source.info.get('icc_profile'):
+        options['icc_profile'] = source.info['icc_profile']
+    exif = source.getexif()
+    if exif:
+        options['exif'] = exif
+    if output.suffix.lower() in {'.jpg', '.jpeg', '.webp'}:
+        options['quality'] = 95
+    if output.suffix.lower() in {'.jpg', '.jpeg'} and img.mode not in ('L', 'RGB', 'CMYK'):
+        img = img.convert('RGB')
+    img.save(output, **options)
+
+
+def scale_image(input_path: Path, output: Path, w: Optional[int], h: Optional[int], mode: str):
+    if (mode == 'fit' and not (w or h)) or (mode != 'fit' and not (w and h)) or min(w or 1, h or 1) < 1:
+        raise ValueError("enter a width or height of at least 1")
+    
+    with Image.open(input_path) as original:
+        source = ImageOps.exif_transpose(original)
+        img = source
+        # Palette and 1-bit images cannot be resampled smoothly
+        if img.mode == 'P':
+            img = img.convert('RGBA' if 'transparency' in img.info else 'RGB')
+        elif img.mode == '1':
+            img = img.convert('L')
         ow, oh = img.size
         
         if mode == 'fit':
-            if w and h:
-                scale = min(w/ow, h/oh)
-                size = (int(ow*scale), int(oh*scale))
-            elif w:
-                size = (w, int(w*oh/ow))
-            elif h:
-                size = (int(h*ow/oh), h)
-            scaled = img.resize(size, Image.LANCZOS)
+            scale = min(w/ow if w else math.inf, h/oh if h else math.inf)
+            scaled = img.resize((max(1, round(ow*scale)), max(1, round(oh*scale))), Image.LANCZOS)
         elif mode == 'fill':
-            scale = max(w/ow, h/oh)
-            nw, nh = int(ow*scale), int(oh*scale)
-            scaled = img.resize((nw, nh), Image.LANCZOS)
-            l, t = (nw-w)//2, (nh-h)//2
-            scaled = scaled.crop((l, t, l+w, t+h))
-        elif mode == 'stretch':
+            scaled = ImageOps.fit(img, (w, h), Image.LANCZOS)
+        else:
             scaled = img.resize((w, h), Image.LANCZOS)
         
         output.parent.mkdir(parents=True, exist_ok=True)
-        scaled.save(output)
+        _save_image(scaled, output, source)
         return scaled.size
 
 
 # ============================================================================
-# TOOL 15: SORT BY RESOLUTION
+# TOOL 15: SORT MEDIA BY RESOLUTION
 # ============================================================================
 
 def organize_by_resolution(directory: Path):
@@ -828,13 +1178,11 @@ def organize_by_resolution(directory: Path):
                 with Image.open(f) as img:
                     w, h = img.size
             elif MediaExtensions.is_video(f):
-                r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                                  '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', str(f)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
-                if 'x' in r.stdout:
-                    w, h = map(int, r.stdout.strip().split('x'))
-                else:
+                streams = ffprobe(f, 'stream=width,height', '-select_streams', 'v:0').get('streams')
+                if not streams:
+                    print(f"  SKIP {f.name}: no video stream")
                     continue
+                w, h = streams[0]['width'], streams[0]['height']
             else:
                 continue
             
@@ -855,6 +1203,9 @@ def organize_by_resolution(directory: Path):
         folder.mkdir(exist_ok=True)
         for f in files:
             try:
+                if os.path.lexists(folder / f.name):
+                    print(f"SKIP {f.name}: already exists in {res}")
+                    continue
                 f.rename(folder / f.name)
             except Exception as e:
                 print(f"ERR moving {f.name}: {e}")
@@ -862,26 +1213,38 @@ def organize_by_resolution(directory: Path):
 
 
 # ============================================================================
-# TOOL 16: MASS CROP IMAGES
+# TOOL 16: CROP IMAGE BORDERS
 # ============================================================================
+
+def _content_box(img: Image.Image) -> Optional[Tuple[int, int, int, int]]:
+    """Bounding box of everything that differs from the top-left pixel's colour."""
+    has_alpha = 'A' in img.getbands() or 'transparency' in img.info
+    img = img.convert('RGBA' if has_alpha else 'RGB')
+    corner = img.getpixel((0, 0))
+    if has_alpha and corner[3] == 0:
+        return img.getchannel('A').getbbox()
+    diff = ImageChops.difference(img, Image.new(img.mode, img.size, corner))
+    diff = ImageChops.add(diff, diff, 2.0, -100)
+    return diff.getbbox(alpha_only=False)
+
 
 def crop_images(files: List[Path], output: Path):
     output.mkdir(exist_ok=True)
     ok, none, fail = 0, 0, 0
     for f in files:
         try:
-            with Image.open(f) as img:
-                bg = Image.new(img.mode, img.size, img.getpixel((0, 0)))
-                diff = ImageChops.difference(img, bg)
-                diff = ImageChops.add(diff, diff, 2.0, -100)
-                bbox = diff.getbbox()
-                if bbox:
-                    cropped = img.crop(bbox)
-                    cropped.save(output / f.name)
+            with Image.open(f) as original:
+                if getattr(original, 'is_animated', False):
+                    raise ValueError("animated and multi-page images are not supported")
+                img = ImageOps.exif_transpose(original)
+                bbox = _content_box(img)
+                if bbox and bbox != (0, 0, *img.size):
+                    _save_image(img.crop(bbox), output / f.name, img)
                     print(f"OK {f.name}")
                     ok += 1
                 else:
-                    print(f"-- {f.name} (no border)")
+                    shutil.copy2(f, output / f.name)
+                    print(f"-- {f.name} (no border, copied unchanged)")
                     none += 1
         except Exception as e:
             print(f"ERR {f.name}: {e}")
@@ -893,6 +1256,14 @@ def crop_images(files: List[Path], output: Path):
 # TOOL 17: VIEW METADATA
 # ============================================================================
 
+def _print_duration(info: dict):
+    try:
+        mins, secs = divmod(int(float(info['format']['duration'])), 60)
+        print(f"Duration: {mins:02d}:{secs:02d}")
+    except (KeyError, ValueError):
+        print("Duration: unknown")
+
+
 def view_metadata(filepath: Path):
     print(f"\n{'='*60}")
     print(f"File: {filepath.name}")
@@ -901,45 +1272,41 @@ def view_metadata(filepath: Path):
     try:
         if MediaExtensions.is_audio(filepath):
             meta = AudioMetadata(filepath)
-            if meta.audio:
-                for field in ['artist', 'album', 'title', 'genre', 'date', 'tracknumber']:
-                    val = meta.get(field)
-                    if val:
-                        print(f"{field.title()}: {val}")
-            
-            # Get duration
-            r = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                              '-of', 'default=noprint_wrappers=1:nokey=1', str(filepath)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if r.returncode == 0:
-                dur = float(r.stdout.strip())
-                mins, secs = divmod(int(dur), 60)
-                print(f"Duration: {mins:02d}:{secs:02d}")
+            for field in ['artist', 'album', 'title', 'genre', 'date', 'tracknumber', 'discnumber']:
+                val = meta.get(field)
+                if val:
+                    print(f"{field.title()}: {val}")
+            _print_duration(ffprobe(filepath, 'format=duration'))
         
         elif MediaExtensions.is_video(filepath):
-            import json
-            r = subprocess.run(['ffprobe', '-v', 'error', '-show_entries',
-                              'stream=width,height,codec_name:format=duration',
-                              '-of', 'json', str(filepath)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if r.returncode == 0:
-                data = json.loads(r.stdout)
-                if 'streams' in data:
-                    for stream in data['streams']:
-                        if 'width' in stream:
-                            print(f"Resolution: {stream['width']}x{stream['height']}")
-                        if 'codec_name' in stream:
-                            print(f"Codec: {stream['codec_name']}")
-                if 'format' in data and 'duration' in data['format']:
-                    dur = float(data['format']['duration'])
-                    mins, secs = divmod(int(dur), 60)
-                    print(f"Duration: {mins:02d}:{secs:02d}")
+            data = ffprobe(filepath, 'stream=width,height,codec_name:format=duration')
+            for stream in data.get('streams', []):
+                if 'width' in stream:
+                    print(f"Resolution: {stream['width']}x{stream['height']}")
+                if 'codec_name' in stream:
+                    print(f"Codec: {stream['codec_name']}")
+            _print_duration(data)
+        
+        elif MediaExtensions.is_image(filepath):
+            with Image.open(filepath) as img:
+                print(f"Resolution: {img.size[0]}x{img.size[1]}")
+                print(f"Format: {img.format} ({img.mode})")
+                exif = img.getexif()
+                fields = {'Camera make': exif.get(0x010F), 'Camera model': exif.get(0x0110),
+                          'Date taken': exif.get_ifd(0x8769).get(0x9003), 'Software': exif.get(0x0131)}
+                for label, val in fields.items():
+                    if val:
+                        print(f"{label}: {str(val).strip()}")
+                if exif.get_ifd(0x8825):
+                    print("GPS location: present")
+        else:
+            print("Error: not a recognised media file")
     except Exception as e:
         print(f"Error: {e}")
 
 
 # ============================================================================
-# TOOL 18: CONVERT TO WEBM
+# TOOL 18: CONVERT VIDEO TO WEBM
 # ============================================================================
 
 def _webm_quality_params(quality_percent: int):
@@ -964,12 +1331,11 @@ def convert_to_webm(files: List[Path], quality_percent: int, output: Path):
     ok, fail = 0, 0
     for f in files:
         try:
-            out = output / f"{f.stem}.webm"
-            r = subprocess.run([
-                'ffmpeg',
-                '-i', str(f),
+            out = output / PathUtils.output_name(f, files, '.webm')
+            run_ffmpeg(
+                '-i', f,
                 '-c:v', 'libvpx-vp9',
-                '-crf', str(crf),
+                '-crf', crf,
                 '-b:v', bitrate,
                 '-speed', '4',
                 '-tile-columns', '2',
@@ -977,18 +1343,15 @@ def convert_to_webm(files: List[Path], quality_percent: int, output: Path):
                 '-threads', '0',
                 '-row-mt', '1',
                 '-c:a', 'libopus',
+                '-af', OPUS_LAYOUTS,
                 '-b:a', '128k',
-                '-y', str(out),
-            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if r.returncode == 0:
-                in_mb  = f.stat().st_size / 1048576
-                out_mb = out.stat().st_size / 1048576
-                pct    = (in_mb - out_mb) / in_mb * 100 if in_mb else 0
-                print(f"OK {f.name} -> {out.name}  ({in_mb:.1f} MB -> {out_mb:.1f} MB, -{pct:.0f}%)")
-                ok += 1
-            else:
-                print(f"ERR {f.name}")
-                fail += 1
+                out=out,
+            )
+            in_mb  = f.stat().st_size / 1048576
+            out_mb = out.stat().st_size / 1048576
+            pct    = (out_mb - in_mb) / in_mb * 100 if in_mb else 0
+            print(f"OK {f.name} -> {out.name}  ({in_mb:.1f} MB -> {out_mb:.1f} MB, {pct:+.0f}%)")
+            ok += 1
         except Exception as e:
             print(f"ERR {f.name}: {e}")
             fail += 1
@@ -996,33 +1359,30 @@ def convert_to_webm(files: List[Path], quality_percent: int, output: Path):
 
 
 # ============================================================================
-# TOOL 19: EXTRACT FRAMES
+# TOOL 19: EXTRACT VIDEO FRAMES
 # ============================================================================
 
 def extract_frames(video_path: Path):
-    output_dir = video_path.parent / "output"
-    output_dir.mkdir(exist_ok=True)
-    output_pattern = str(output_dir / "frame_%06d.png")
+    output_dir = PathUtils.ensure_unique(video_path.parent / f"{video_path.stem}_frames")
+    output_dir.mkdir()
 
     print(f"Extracting frames from: {video_path.name}")
     print(f"Output dir:             {output_dir}\n")
 
-    r = subprocess.run([
-        'ffmpeg',
-        '-i', str(video_path),
-        '-map', '0:v:0',
-        '-vsync', 'vfr',
-        '-an',
-        '-dn',
-        output_pattern,
-    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # ffmpeg reads % in the path as a frame number, so double it
+    pattern = str(output_dir).replace('%', '%%') + '/frame_%06d.png'
+    r = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(video_path), '-map', '0:V:0',
+                        '-fps_mode', 'vfr', pattern], capture_output=True, text=True, errors='replace')
 
+    frames = sum(1 for _ in output_dir.glob("frame_*.png"))
     if r.returncode == 0:
-        frames = list(output_dir.glob("frame_*.png"))
-        print(f"OK  {len(frames)} frame(s) saved to {output_dir}")
+        print(f"OK  {frames} frame(s) saved to {output_dir}")
     else:
-        print("ERR ffmpeg returned an error:")
-        print(r.stderr.decode(errors='replace').splitlines()[-1])
+        print(f"ERR {(r.stderr.strip().splitlines() or ['ffmpeg failed'])[-1]}")
+        if frames:
+            print(f"    {frames} frame(s) were saved before the error")
+        else:
+            output_dir.rmdir()
 
 
 # ============================================================================
@@ -1031,38 +1391,33 @@ def extract_frames(video_path: Path):
 
 def _detect_hdr_type(filepath: Path) -> Optional[str]:
     """Return HDR type string, or None if SDR."""
-    r = subprocess.run([
-        'ffprobe', '-v', 'quiet',
-        '-select_streams', 'v:0',
-        '-show_entries', 'stream=color_transfer,color_primaries,color_space',
-        '-of', 'default=noprint_wrappers=1:nokey=0',
-        str(filepath),
-    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # HDR10+ metadata is only visible on decoded frames, so read the first one
+    info = ffprobe(filepath, 'stream=codec_tag_string,color_transfer,color_primaries:'
+                   'stream_side_data=side_data_type:frame_side_data=side_data_type:frame=',
+                   '-select_streams', 'v:0', '-read_intervals', '%+#1')
+    return _classify_hdr(info)
 
-    transfer = primaries = ""
-    for line in r.stdout.splitlines():
-        if line.startswith("color_transfer="):
-            transfer = line.split("=", 1)[1].strip()
-        elif line.startswith("color_primaries="):
-            primaries = line.split("=", 1)[1].strip()
 
-    if transfer in ("smpte2084", "bt2020-10", "bt2020-12"):
-        # Check for Dolby Vision side data
-        dv = subprocess.run([
-            'ffprobe', '-v', 'quiet',
-            '-show_entries', 'stream_side_data=side_data_type',
-            '-of', 'default=noprint_wrappers=1',
-            str(filepath),
-        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if "dolby" in dv.stdout.lower():
-            return "Dolby Vision"
-        return "HDR10"
-    elif transfer == "arib-std-b67":
-        return "HLG (Hybrid Log-Gamma)"
-    elif transfer == "smpte2094-10":
+def _classify_hdr(info: dict) -> Optional[str]:
+    stream = next(iter(info.get('streams', [])), {})
+    side_data = ' '.join(
+        item.get('side_data_type', '')
+        for part in [stream, *info.get('frames', [])]
+        for item in part.get('side_data_list', [])
+    ).lower()
+    transfer = stream.get('color_transfer', 'unknown')
+
+    if 'dovi' in side_data or 'dolby' in side_data or stream.get('codec_tag_string') in ('dvh1', 'dvhe', 'dva1', 'dvav', 'dav1'):
+        return "Dolby Vision"
+    if 'smpte2094-40' in side_data or 'hdr10+' in side_data:
         return "HDR10+"
-    elif primaries == "bt2020":
-        return "HDR (bt2020 wide gamut)"
+    if transfer == 'smpte2084':
+        return "HDR10"
+    if transfer == 'arib-std-b67':
+        return "HLG (Hybrid Log-Gamma)"
+    # bt2020-10 and bt2020-12 are SDR transfers, so only an untagged file is doubtful
+    if stream.get('color_primaries') == 'bt2020' and transfer in ('unknown', 'reserved'):
+        return "Possible HDR (bt2020)"
     return None
 
 
@@ -1078,7 +1433,8 @@ def find_hdr_videos(directory: Path, recursive: bool = False):
         print(f"\rChecking {i}/{len(files)}...", end='', flush=True)
         try:
             hdr_type = _detect_hdr_type(f)
-        except Exception:
+        except Exception as e:
+            print(f"\r{f'ERR {f.name}: {e}':<60}")
             continue
         if hdr_type:
             found += 1
@@ -1099,20 +1455,18 @@ def find_hdr_videos(directory: Path, recursive: bool = False):
 #  1. EXIF DateTimeOriginal / DateTimeDigitized
 #  2. Embedded thumbnail EXIF (survives many stripping tools)
 #  3. XMP metadata block (survives independently of EXIF)
-#  4. MakerNotes raw scan (Canon/Nikon/Apple/Sony date strings)
+#  4. EXIF DateTime (last change), then a raw scan for MakerNotes date strings
 #  5. Filename-embedded date patterns
-#  6. Video container atoms (MP4 mvhd, AVI IDIT)
+#  6. Video container (MP4 mvhd, AVI IDIT, ffprobe creation_time)
 #  7. Audio ID3 / mutagen tags
 #  8. PDF CreationDate
-#  9. Office Open-XML core properties
+#  9. Office Open-XML and OpenDocument properties
 # 10. EXIF Model -> device release year floor
 # 11. JPEG quantization table -> camera fingerprint floor
-# 12. Filesystem timestamp (filtered: skips timestamps matching recovery date)
+# 12. Filesystem timestamp (filtered: skips timestamps from the recovery onwards)
 # 13. Drive-era fallback (last resort, year-only)
 # ============================================================================
 
-import io
-import struct
 import zipfile
 from datetime import datetime, timedelta
 from enum import IntEnum
@@ -1122,20 +1476,6 @@ try:
     HAS_PYMUPDF = True
 except ImportError:
     HAS_PYMUPDF = False
-
-try:
-    from hachoir.parser import createParser
-    from hachoir.metadata import extractMetadata
-    HAS_HACHOIR = True
-except ImportError:
-    HAS_HACHOIR = False
-
-try:
-    from PIL.ExifTags import TAGS as EXIF_TAGS
-    HAS_EXIF_TAGS = True
-except ImportError:
-    HAS_EXIF_TAGS = False
-
 
 class DatePrecision(IntEnum):
     UNKNOWN = 0
@@ -1161,7 +1501,6 @@ class DateResult:
 
 
 # Device database: (substring_in_make_model_lower, release_year, latest_year, label)
-# Sorted longest-first so "iphone 6s" matches before "iphone 6"
 _DEVICE_DB = [
     ("iphone 3gs",        2009, 2011, "iPhone 3GS"),
     ("iphone 3g",         2008, 2010, "iPhone 3G"),
@@ -1275,6 +1614,8 @@ _DEVICE_DB = [
     ("gopro hero 6",  2017, 2099, "GoPro Hero 6"),
     ("dji",           2012, 2099, "DJI Camera"),
 ]
+# Longest first, so "iphone 6s plus" is tried before "iphone 6s"
+_DEVICE_DB.sort(key=lambda device: -len(device[0]))
 
 # QT fingerprint DB: (first_16_luma_values, release_year, latest_year, label)
 _QT_DB = [
@@ -1308,7 +1649,7 @@ class RecoverDate:
 
     IMAGE_EXTS = {'.jpg','.jpeg','.tif','.tiff','.png','.heic','.heif',
                   '.webp','.cr2','.nef','.arw','.orf','.rw2','.dng','.raw'}
-    VIDEO_EXTS = {'.mp4','.m4v','.mov','.3gp','.avi','.mkv','.wmv','.flv'}
+    VIDEO_EXTS = {'.mp4','.m4v','.mov','.3gp','.avi','.mkv','.webm','.wmv','.flv'}
     AUDIO_EXTS = {'.mp3','.m4a','.aac','.flac','.ogg','.opus','.wma','.wav','.aiff'}
     OFFICE_EXTS= {'.docx','.xlsx','.pptx','.odt','.ods','.odp'}
 
@@ -1332,12 +1673,20 @@ class RecoverDate:
                 return datetime.strptime(s.strip()[:19], fmt)
             except (ValueError, AttributeError):
                 pass
-        return None
+        try:
+            return datetime.strptime(s.strip()[:16], "%Y-%m-%dT%H:%M")
+        except (ValueError, AttributeError):
+            return None
 
     def _lookup_device(self, make: str, model: str) -> Optional[Tuple[int, int, str]]:
         combined = (make + " " + model).lower()
+        # Written "HERO12" and "Z 6" by the cameras themselves
+        combined = re.sub(r'\bhero(\d)', r'hero \1', combined)
+        combined = re.sub(r'\bz (\d)', r'z\1', combined)
         for needle, ry, ly, label in _DEVICE_DB:
-            if needle in combined:
+            # "canon eos r" must not match "canon eos rebel"; Samsung codes do carry a region letter
+            end = '' if needle.startswith('sm-') else r'(?![a-z0-9])'
+            if re.search(re.escape(needle) + end, combined):
                 return (ry, ly, label)
         return None
 
@@ -1380,99 +1729,67 @@ class RecoverDate:
 
     # ── individual strategies ─────────────────────────────────────────────────
 
-    def _read_exif_tagged(self, img) -> dict:
-        """
-        Read EXIF tags from a PIL Image using the best available API.
-        img.getexif()  — Pillow 6+, works for JPEG, PNG, TIFF, HEIF, WebP.
-        img._getexif() — legacy JPEG-only shim; raises AttributeError on PNG.
-        We try getexif() first so PNG images are not silently skipped.
-        """
-        if not HAS_EXIF_TAGS:
-            return {}
-        # Modern API (Pillow 6+) — works for all formats including PNG
-        if hasattr(img, 'getexif'):
-            try:
-                exif_obj = img.getexif()
-                if exif_obj:
-                    return {EXIF_TAGS.get(k, k): v for k, v in exif_obj.items()}
-            except Exception:
-                pass
-        # Legacy JPEG-only fallback
-        if hasattr(img, '_getexif'):
-            try:
-                raw = img._getexif() or {}
-                return {EXIF_TAGS.get(k, k): v for k, v in raw.items()}
-            except Exception:
-                pass
-        return {}
+    def _exif_dates(self, exif) -> Tuple[Optional[datetime], Optional[datetime]]:
+        """Return (captured, last changed) from a PIL Exif object."""
+        # DateTimeOriginal and DateTimeDigitized live in the Exif sub-directory, not the main one
+        sub = exif.get_ifd(0x8769)
+        captured = next(filter(None, (
+            self._sane(self._parse_dt(str(value)))
+            for value in (sub.get(0x9003), sub.get(0x9004), exif.get(0x9003), exif.get(0x9004)) if value
+        )), None)
+        return captured, self._sane(self._parse_dt(str(exif.get(0x0132, ''))))
 
-    def _exif(self, path: Path) -> Tuple[Optional[datetime], Optional[str], Optional[str]]:
+    def _exif(self, path: Path) -> Tuple[Optional[datetime], Optional[datetime], str, str]:
+        """Return (captured, last changed, make, model)."""
         try:
-            img = Image.open(path)
-            tagged = self._read_exif_tagged(img)
-            dt = None
-            for field in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
-                rv = tagged.get(field)
-                if rv:
-                    dt = self._sane(self._parse_dt(str(rv)))
-                    if dt:
-                        break
-            make  = str(tagged.get("Make",  "") or "").strip() or None
-            model = str(tagged.get("Model", "") or "").strip() or None
-            return dt, make, model
+            with Image.open(path) as img:
+                exif = img.getexif()
+                make, model = (str(exif.get(tag) or '').strip('\0 ') for tag in (0x010F, 0x0110))
+                return *self._exif_dates(exif), make, model
         except Exception:
-            return None, None, None
+            return None, None, '', ''
 
     def _thumbnail_exif(self, path: Path) -> Optional[datetime]:
         try:
-            img = Image.open(path)
-            # getexif() covers PNG embedded EXIF directly — no need to dig for a thumbnail
-            tagged = self._read_exif_tagged(img)
-            for field in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
-                rv = tagged.get(field)
-                if rv:
-                    dt = self._sane(self._parse_dt(str(rv)))
-                    if dt:
-                        return dt
-            # Also check for a JPEG thumbnail embedded inside a raw EXIF blob
-            exif_raw = img.info.get("exif", b"")
-            if isinstance(exif_raw, bytes):
-                thumb_start = exif_raw.find(b'\xff\xd8', 6)
-                if thumb_start != -1:
-                    thumb = Image.open(io.BytesIO(exif_raw[thumb_start:]))
-                    tagged2 = self._read_exif_tagged(thumb)
-                    for field in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
-                        rv = tagged2.get(field)
-                        if rv:
-                            dt = self._sane(self._parse_dt(str(rv)))
-                            if dt:
-                                return dt
+            with Image.open(path) as img:
+                exif_raw = img.info.get("exif", b"")
+            thumb_start = exif_raw.find(b'\xff\xd8', 6)
+            if thumb_start != -1:
+                with Image.open(io.BytesIO(exif_raw[thumb_start:])) as thumb:
+                    captured, changed = self._exif_dates(thumb.getexif())
+                    return captured or changed
         except Exception:
             pass
         return None
 
+    def _read_ends(self, path: Path, head: int, tail: int) -> bytes:
+        """Read the start and end of a file, where metadata is normally stored."""
+        with open(path, 'rb') as f:
+            data = f.read(head)
+            size = os.path.getsize(path)
+            if size > head:
+                f.seek(max(head, size - tail))
+                data += f.read()
+        return data
+
     def _xmp(self, path: Path) -> Optional[datetime]:
-        _re = re.compile(
-            rb'(?:xmp:CreateDate|xmp:ModifyDate|photoshop:DateCreated|'
-            rb'xmpMM:CreateDate|exif:DateTimeOriginal)[^>]*>([^<]{10,25})<',
-            re.IGNORECASE
-        )
         try:
-            with open(path, 'rb') as f:
-                data = f.read(131072)
-            start = data.find(b'<xpacket')
-            if start == -1:
-                start = data.find(b'<?xpacket')
-            if start == -1:
-                return None
-            end = data.find(b'</xmpmeta>', start)
-            block = data[start: end+200] if end != -1 else data[start: start+65536]
-            for m in _re.finditer(block):
-                dt = self._sane(self._parse_dt(m.group(1).decode(errors='ignore').strip()))
+            data = self._read_ends(path, 1 << 20, 1 << 18)
+        except OSError:
+            return None
+        start = data.find(b'<x:xmpmeta')
+        if start == -1:
+            start = data.find(b'<?xpacket begin')
+        if start == -1:
+            return None
+        end = data.find(b'</x:xmpmeta>', start)
+        block = data[start: end if end != -1 else start + (1 << 18)]
+        # Values are written as <tag>value</tag> or as tag="value"
+        for tag in (b'exif:DateTimeOriginal', b'photoshop:DateCreated', b'xmp:CreateDate', b'xmp:ModifyDate'):
+            for m in re.finditer(tag + rb'(?:\s*=\s*["\']|>)\s*([^"\'<]{10,35})', block):
+                dt = self._sane(self._parse_dt(m.group(1).decode(errors='ignore')))
                 if dt:
                     return dt
-        except Exception:
-            pass
         return None
 
     def _makernotes(self, path: Path) -> Optional[datetime]:
@@ -1503,8 +1820,10 @@ class RecoverDate:
             (r'WhatsApp\s+\w+\s+(\d{4})-(\d{2})-(\d{2})', 1, 2, 3),
             (r'(?:^|[_\-\s(])(\d{4})(?:$|[_\-\s)])', 1, None, None),
         ]
+        # PhotoRec names files f<sector number>, which can look like a date
+        stem = re.sub(r'^[ft]\d{7,}(?=_|$)', '', path.stem)
         for pat, yi, mi, di in patterns:
-            m = re.search(pat, path.stem)
+            m = re.search(pat, stem)
             if not m:
                 continue
             try:
@@ -1526,54 +1845,87 @@ class RecoverDate:
                 pass
         return None, DatePrecision.UNKNOWN
 
+    def _mp4_created(self, path: Path) -> Optional[datetime]:
+        """Read the creation time from moov/mvhd, wherever moov is in the file."""
+        with open(path, 'rb') as f:
+            def boxes(pos: int, end: int):
+                while pos + 8 <= end:
+                    f.seek(pos)
+                    head = f.read(16)
+                    if len(head) < 8:
+                        return
+                    size, kind = struct.unpack_from('>I4s', head)
+                    header = 8
+                    if size == 1 and len(head) == 16:
+                        size, header = struct.unpack_from('>Q', head, 8)[0], 16
+                    elif size == 0:
+                        size = end - pos
+                    if size < header:
+                        return
+                    yield kind, pos + header, pos + size
+                    pos += size
+
+            for kind, start, end in boxes(0, os.path.getsize(path)):
+                if kind != b'moov':
+                    continue
+                for child, start, _ in boxes(start, end):
+                    if child == b'mvhd':
+                        f.seek(start)
+                        body = f.read(12)
+                        secs = struct.unpack_from('>Q' if body[0] else '>I', body, 4)[0]
+                        # The epoch is 1904, but some cameras count from 1970
+                        for epoch in (datetime(1904, 1, 1), datetime(1970, 1, 1)):
+                            dt = self._sane(epoch + timedelta(seconds=secs)) if secs else None
+                            if dt:
+                                return dt
+        return None
+
     def _video_container(self, path: Path) -> Optional[datetime]:
         try:
-            with open(path, 'rb') as f:
-                data = f.read(min(2097152, os.path.getsize(path)))
+            tags = ffprobe(path, 'format_tags').get('format', {}).get('tags', {})
+            tags = {key.lower(): value for key, value in tags.items()}
+        except Exception:
+            tags = {}
+        # Apple stores the local capture time here; mvhd and creation_time are in UTC
+        dt = self._sane(self._parse_dt(tags.get('com.apple.quicktime.creationdate', '')))
+        if dt:
+            return dt
+        try:
             ext = path.suffix.lower()
-            if ext in ('.mp4', '.m4v', '.mov', '.m4a', '.3gp'):
-                QT_EPOCH = datetime(1904, 1, 1)
-                idx = 0
-                while idx < len(data) - 8:
-                    size = struct.unpack_from(">I", data, idx)[0]
-                    if data[idx+4:idx+8] == b'mvhd' and size >= 24:
-                        v = data[idx+8]
-                        secs = struct.unpack_from(">I", data, idx+12)[0] if v == 0 \
-                               else struct.unpack_from(">Q", data, idx+12)[0]
-                        if secs > 0:
-                            return self._sane(QT_EPOCH + timedelta(seconds=int(secs)))
-                    if size < 8: break
-                    idx += size
+            if ext in ('.mp4', '.m4v', '.mov', '.3gp'):
+                dt = self._mp4_created(path)
+                if dt:
+                    return dt
             elif ext == '.avi':
+                data = self._read_ends(path, 2097152, 0)
                 idx = data.find(b'IDIT')
                 if idx != -1:
                     sz  = struct.unpack_from("<I", data, idx+4)[0]
-                    raw = data[idx+8: idx+8+sz].decode(errors='ignore').strip('\x00').strip()
-                    for fmt in ("%a %b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S"):
+                    raw = data[idx+8: idx+8+sz].decode(errors='ignore').strip('\x00\r\n ')
+                    for fmt in ("%a %b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S", "%Y:%m:%d %H:%M:%S"):
                         try:
                             return self._sane(datetime.strptime(raw[:24], fmt))
                         except ValueError:
                             pass
         except Exception:
             pass
+        for key in ('creation_time', 'date'):
+            dt = self._sane(self._parse_dt(tags.get(key, '')))
+            if dt:
+                return dt
         return None
 
     def _audio_tag(self, path: Path) -> Optional[datetime]:
-        try:
-            f = MutagenFile(path, easy=True)
-            if not f:
-                return None
-            for key in ('date', 'year', 'originaldate', 'tdrc', 'tyer'):
-                val = f.get(key)
-                if val:
-                    raw = str(val[0]).strip()[:10]
-                    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y"):
-                        try:
-                            return self._sane(datetime.strptime(raw, fmt))
-                        except ValueError:
-                            pass
-        except Exception:
-            pass
+        meta = AudioMetadata(path)
+        for key in ('date', 'originaldate'):
+            raw = meta.get(key, '')[:10]
+            for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m", "%Y"):
+                try:
+                    dt = self._sane(datetime.strptime(raw, fmt))
+                except ValueError:
+                    continue
+                if dt:
+                    return dt
         return None
 
     def _pdf(self, path: Path) -> Optional[datetime]:
@@ -1590,23 +1942,29 @@ class RecoverDate:
             except Exception:
                 pass
         try:
-            with open(path, 'rb') as f:
-                data = f.read(min(65536, os.path.getsize(path)))
-            m = _re.search(data)
-            if m:
-                return self._sane(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))))
-        except Exception:
-            pass
+            data = self._read_ends(path, 65536, 65536)
+        except OSError:
+            return None
+        for prefix in (rb'/CreationDate\s*\(', rb'/ModDate\s*\(', b''):
+            for m in re.finditer(prefix + _re.pattern, data):
+                try:
+                    dt = self._sane(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+                except ValueError:
+                    continue
+                if dt:
+                    return dt
         return None
 
     def _office(self, path: Path) -> Optional[datetime]:
         _re = re.compile(r'(\d{4})-(\d{2})-(\d{2})')
         try:
             with zipfile.ZipFile(path) as z:
-                if 'docProps/core.xml' not in z.namelist():
+                # Office Open XML, or OpenDocument
+                part = next((n for n in ('docProps/core.xml', 'meta.xml') if n in z.namelist()), None)
+                if not part:
                     return None
-                xml = z.read('docProps/core.xml').decode(errors='ignore')
-                for tag in ('dcterms:created', 'dcterms:modified', 'dc:date'):
+                xml = z.read(part).decode(errors='ignore')
+                for tag in ('dcterms:created', 'meta:creation-date', 'dcterms:modified', 'dc:date'):
                     m = re.search(rf'<{tag}[^>]*>([^<]+)<', xml)
                     if m:
                         dm = _re.search(m.group(1))
@@ -1630,8 +1988,8 @@ class RecoverDate:
                 if not self._sane(dt):
                     continue
                 if self.recovery_date is not None:
-                    if abs((dt.date() - self.recovery_date.date()).days) <= 1:
-                        continue   # poisoned — stamped during recovery
+                    if dt.date() >= self.recovery_date.date() - timedelta(days=1):
+                        continue   # poisoned — stamped during or after recovery
                 return dt
         except Exception:
             pass
@@ -1641,11 +1999,12 @@ class RecoverDate:
 
     def resolve(self, path: Path) -> DateResult:
         ext  = path.suffix.lower()
-        make = model = None
+        make = model = ''
+        changed = None
 
         # 1. EXIF DateTimeOriginal
-        if ext in self.IMAGE_EXTS | self.VIDEO_EXTS:
-            dt, make, model = self._exif(path)
+        if ext in self.IMAGE_EXTS:
+            dt, changed, make, model = self._exif(path)
             if dt:
                 return DateResult(dt, DatePrecision.FULL, "EXIF DateTimeOriginal")
 
@@ -1661,7 +2020,9 @@ class RecoverDate:
             if dt:
                 return DateResult(dt, DatePrecision.FULL, "XMP metadata")
 
-        # 4. MakerNotes raw scan
+        # 4. EXIF DateTime, then MakerNotes raw scan
+        if changed:
+            return DateResult(changed, DatePrecision.FULL, "EXIF DateTime")
         if ext in self.IMAGE_EXTS:
             dt = self._makernotes(path)
             if dt:
@@ -1697,9 +2058,7 @@ class RecoverDate:
                 return DateResult(dt, DatePrecision.FULL, "Office XML")
 
         # 10 + 11. Device model / QT floor
-        if ext in self.IMAGE_EXTS and make is None:
-            _, make, model = self._exif(path)
-        device_floor = self._lookup_device(make or "", model or "") if (make or model) else None
+        device_floor = self._lookup_device(make, model) if (make or model) else None
 
         qt_floor = None
         if ext in {'.jpg', '.jpeg'}:
@@ -1762,16 +2121,16 @@ class RecoverDate:
     # ── public entry point ────────────────────────────────────────────────────
 
     def run(self):
-        directory = PathUtils.get_valid_path("Directory: ")
+        directory = PathUtils.get_directory()
 
         # Recovery date
         print("\nRecovery date — when did you copy files off the dead drive?")
-        print("Filesystem timestamps on this date are poisoned and will be skipped.")
+        print("Filesystem timestamps from then on are poisoned and will be skipped.")
         raw = input("Recovery date (YYYY-MM-DD, or blank to skip): ").strip()
         if raw:
             try:
                 self.recovery_date = datetime.strptime(raw, "%Y-%m-%d")
-                print(f"OK Timestamps within ±1 day of {self.recovery_date.date()} ignored.")
+                print(f"OK Timestamps from {self.recovery_date.date() - timedelta(days=1)} onwards ignored.")
             except ValueError:
                 print("Invalid format, skipping recovery date filter.")
 
@@ -1797,8 +2156,8 @@ class RecoverDate:
         recursive = UserInput.yes_no("Recursive?")
 
         # Collect files
-        all_exts = (MediaExtensions.IMAGE | MediaExtensions.VIDEO |
-                    MediaExtensions.AUDIO | {'.pdf','.docx','.xlsx','.pptx'})
+        all_exts = (MediaExtensions.IMAGE | MediaExtensions.VIDEO | MediaExtensions.AUDIO |
+                    self.IMAGE_EXTS | self.VIDEO_EXTS | self.AUDIO_EXTS | self.OFFICE_EXTS | {'.pdf'})
         files = FileScanner.scan(directory, all_exts, recursive)
         if not files:
             print("No media files found.")
@@ -1817,20 +2176,14 @@ class RecoverDate:
         print()
         for path in files:
             try:
-                result = self.resolve(path)
-                prefix = result.prefix()
-
-                # Skip if the file already carries a date prefix (MM-DD-YYYY or 00-00-YYYY).
-                # Match on the pattern rather than the computed prefix so a file that was
-                # previously given a year-only prefix isn't re-skipped when we now know
-                # the full date, and so PNG files with names starting with digits aren't
-                # wrongly skipped.
-                already_dated = re.match(r'^\d{2}-\d{2}-\d{4}_', path.name)
-                if already_dated:
+                # Files from an earlier run keep their date, even if it was year-only
+                if re.match(r'^\d{2}-\d{2}-\d{4}_', path.name):
                     print(f"SKIP {path.name} (already dated)")
                     self.stats['skipped'] += 1
                     continue
 
+                result = self.resolve(path)
+                prefix = result.prefix()
                 new_name = f"{prefix}_{path.name}"
                 new_path = path.parent / new_name
 
@@ -1855,6 +2208,242 @@ class RecoverDate:
 
 
 # ============================================================================
+# TOOL 21: IDENTIFY MUSIC
+# ============================================================================
+
+class InvalidKey(Exception):
+    pass
+
+
+class MusicIdentifier:
+    """Fills in missing tags from acoustid.org, which recognises a track by its audio fingerprint."""
+    URL = 'https://api.acoustid.org/v2/lookup'
+    KEY_FILE = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'media-tools' / 'acoustid-key'
+    MIN_SCORE = 0.8
+    INTERVAL = 0.35  # The service allows three requests per second
+    
+    def __init__(self):
+        self.key = os.environ.get('ACOUSTID_API_KEY', '').strip()
+        if not self.key and self.KEY_FILE.is_file():
+            self.key = self.KEY_FILE.read_text().strip()
+        self.key_is_new = False
+        self.last_request = 0.0
+    
+    def run(self, files: List[Path]):
+        untagged = []
+        for f in files:
+            meta = AudioMetadata(f)
+            if all(meta.get(field) for field in ('title', 'artist', 'album')):
+                continue
+            if f.suffix.lower() == '.aac':
+                print(f"SKIP {f.name} (.aac files cannot hold tags)")
+                continue
+            untagged.append(f)
+        print(f"{len(untagged)} of {len(files)} files lack a title, artist or album.")
+        if not untagged:
+            return
+        
+        print("Their fingerprints and lengths are sent to acoustid.org, not the audio or the file names.\n")
+        if not self.key and not self._ask_key():
+            return
+        
+        matches = {}
+        for i, f in enumerate(untagged, 1):
+            try:
+                recording = self._identify(f)
+            except InvalidKey:
+                return
+            except ConnectionError as e:
+                print(f"ERR {e}")
+                break
+            except Exception as e:
+                print(f"ERR {f.name}: {e}")
+                continue
+            if recording:
+                matches[f] = recording
+                print(f"OK  [{i}/{len(untagged)}] {f.name} -> {self._credit(recording)} - {recording['title']}")
+            else:
+                print(f"--  [{i}/{len(untagged)}] {f.name}: no match that fits its tags")
+        
+        changes = self._new_tags(matches, files)
+        if not changes:
+            print("\nNothing to add.")
+            return
+        print("\nMissing tags that would be added:")
+        for f, tags in changes.items():
+            print(f"  {f.name}: " + ", ".join(f"{field}={value}" for field, value in tags.items()))
+        if not UserInput.yes_no(f"\nWrite them to {len(changes)} files? Existing tags are kept"):
+            print("Cancelled")
+            return
+        
+        ok, fail = 0, 0
+        for f, tags in changes.items():
+            try:
+                self._write(f, tags)
+                ok += 1
+            except Exception as e:
+                print(f"ERR {f.name}: {e}")
+                fail += 1
+        print(f"\nTagged: {ok} | Not identified: {len(untagged) - len(matches)} | Failed: {fail}")
+    
+    def _ask_key(self) -> bool:
+        print("This needs a free AcoustID application key: https://acoustid.org/new-application")
+        self.key = input("Key (Enter to cancel): ").strip()
+        self.key_is_new = bool(self.key)
+        return self.key_is_new
+    
+    def _save_key(self):
+        self.key_is_new = False
+        try:
+            self.KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.KEY_FILE.unlink(missing_ok=True)
+            with open(os.open(self.KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as file:
+                file.write(self.key + '\n')
+            print(f"Key saved to {self.KEY_FILE}")
+        except OSError as e:
+            print(f"The key could not be saved: {e}")
+    
+    def _identify(self, f: Path) -> Optional[dict]:
+        """The best matching recording that does not contradict the file's own title and artist."""
+        r = subprocess.run(['fpcalc', '-json', str(f)], capture_output=True, text=True, errors='replace')
+        try:
+            info = json.loads(r.stdout)
+        except ValueError:
+            raise RuntimeError((r.stderr.strip().splitlines() or ["fpcalc failed"])[-1])
+        
+        while True:
+            try:
+                reply = self._request(info)
+                break
+            except InvalidKey:
+                print("AcoustID does not accept this key.")
+                if not self._ask_key():
+                    raise
+        if self.key_is_new:
+            self._save_key()
+        
+        meta = AudioMetadata(f)
+        title, artist = meta.get('title'), meta.get('artist')
+        candidates = [(result['score'] * recording.get('sources', 1), recording)
+                      for result in reply.get('results', []) if result['score'] >= self.MIN_SCORE
+                      for recording in result.get('recordings', [])
+                      if recording.get('title') and recording.get('artists')
+                      and (not title or self._similar(title, recording['title']))
+                      and (not artist or self._similar(artist, self._credit(recording)))]
+        return max(candidates, key=lambda c: c[0])[1] if candidates else None
+    
+    def _request(self, info: dict) -> dict:
+        body = urllib.parse.urlencode({
+            'client': self.key, 'format': 'json', 'duration': int(info['duration']), 'fingerprint': info['fingerprint'],
+            'meta': 'recordings releasegroups releases tracks sources'})
+        request = urllib.request.Request(self.URL, gzip.compress(body.encode()),
+                                         {'Content-Encoding': 'gzip', 'User-Agent': 'Media-Tools'})
+        error = ''
+        for attempt in range(3):
+            time.sleep(max(0.0, self.last_request + self.INTERVAL * (1 + 10 * attempt) - time.monotonic()))
+            self.last_request = time.monotonic()
+            try:
+                with urllib.request.urlopen(request, timeout=30) as r:
+                    reply = json.load(r)
+            except urllib.error.HTTPError as e:
+                try:
+                    reply = json.load(e)
+                except ValueError:
+                    reply = {'error': {'code': 5, 'message': f"HTTP {e.code}"}}
+            except (OSError, ValueError) as e:
+                error = str(getattr(e, 'reason', None) or e)
+                continue
+            if reply.get('status') == 'ok':
+                return reply
+            problem = reply.get('error', {})
+            if problem.get('code') == 4:
+                raise InvalidKey
+            error = problem.get('message', 'unknown error')
+            if problem.get('code') not in (5, 13, 14):  # Server trouble or too many requests
+                raise RuntimeError(f"AcoustID: {error}")
+        raise ConnectionError(f"acoustid.org is not available: {error}")
+    
+    @staticmethod
+    def _credit(item: dict) -> str:
+        artists = item.get('artists', [])
+        return ''.join(a['name'] + (a.get('joinphrase', ', ') if i < len(artists) else '')
+                       for i, a in enumerate(artists, 1))
+    
+    @staticmethod
+    def _similar(a: str, b: str) -> bool:
+        """Equal, or one contains the other ("Song" and "Song (Remastered)"), ignoring case, accents and punctuation."""
+        a, b = (re.sub(r'[\W_]+', '', unicodedata.normalize('NFKD', t).casefold()) or t for t in (a, b))
+        shorter, longer = sorted((a, b), key=len)
+        return a == b or (len(shorter) >= 4 and shorter in longer)
+    
+    def _new_tags(self, matches: Dict[Path, dict], files: List[Path]) -> Dict[Path, dict]:
+        albums = {f: self._albums(recording) for f, recording in matches.items()}
+        identified = Counter(f.parent for f in matches)
+        in_folder = Counter(f.parent for f in files)
+        shared = Counter((f.parent, release) for f, found in albums.items() for release in {a['release'] for a in found})
+        changes = {}
+        for f, recording in matches.items():
+            meta = AudioMetadata(f)
+            tags = {'title': recording['title'], 'artist': self._credit(recording)}
+            album = meta.get('album')
+            found = [a for a in albums[f] if not album or self._similar(album, a['album'])]
+            if found:
+                def rank(a):
+                    # A folder is usually one album, so prefer a release that holds most of its files
+                    votes = shared[f.parent, a['release']]
+                    votes = votes if votes >= 3 and votes * 2 >= identified[f.parent] else 0
+                    return votes, a['kind'], -a['year'], -abs(a['tracks'] - in_folder[f.parent]), a['release']
+                best = max(found, key=rank)
+                tags.update({'album': best['album'], 'albumartist': best['artist'],
+                             'date': str(best['year']) if best['year'] < 9999 else '',
+                             'tracknumber': str(best['track']),
+                             'discnumber': str(best['disc']) if best['discs'] > 1 else ''})
+            tags = {field: value for field, value in tags.items() if value and not meta.get(field)}
+            if tags:
+                changes[f] = tags
+        return changes
+    
+    @staticmethod
+    def _albums(recording: dict) -> List[dict]:
+        """Every release of a recording, with the track's place on it."""
+        found = []
+        for group in recording.get('releasegroups', []):
+            releases = group.get('releases', [])
+            year = min((r.get('date', {}).get('year', 9999) for r in releases), default=9999)
+            kind = 0 if group.get('secondarytypes') else {'Album': 3, 'EP': 2, 'Single': 1}.get(group.get('type'), 0)
+            for release in releases:
+                for medium in release.get('mediums', []):
+                    for track in medium.get('tracks', []):
+                        found.append({
+                            'release': release['id'], 'album': release.get('title') or group.get('title', ''),
+                            'artist': MusicIdentifier._credit(group), 'kind': kind, 'year': year,
+                            'track': track['position'], 'disc': medium.get('position', 1),
+                            'discs': release.get('medium_count', 1), 'tracks': release.get('track_count', 0)})
+        return found
+    
+    @staticmethod
+    def _write(f: Path, tags: Dict[str, str]):
+        audio = MutagenFile(f, easy=True)
+        if audio is None:
+            raise ValueError("unrecognised audio format")
+        had_tags = audio.tags is not None
+        if not had_tags:
+            audio.add_tags()
+        for field, value in tags.items():
+            id3_name, ape_name = AudioMetadata.OTHER_KEYS[field][:2]
+            if isinstance(audio.tags, ID3):
+                audio.tags.add(Frames[id3_name](encoding=3, text=[value]))
+            elif isinstance(audio.tags, APEv2):
+                audio.tags[ape_name] = value
+            else:
+                audio[field] = value
+        if isinstance(audio.tags, EasyID3):
+            audio.save(v2_version=4 if had_tags and ID3(f).version[1] == 4 else 3)
+        else:
+            audio.save()
+
+
+# ============================================================================
 # MAIN MENU
 # ============================================================================
 
@@ -1862,60 +2451,71 @@ def show_menu(cmds: List[str], sel: int):
     clear()
     print("\033[1m  Media Tools\033[0m")
     print("  -----------\n")
+    # Leave out the blank lines when the menu would not fit the terminal
+    end = "\n\n" if shutil.get_terminal_size().lines > 2 * len(cmds) + 3 else "\n"
     for i, cmd in enumerate(cmds):
-        if i == sel:
-            print(f"\033[1m> {cmd}\033[0m\n")
-        else:
-            print(f"  {cmd}\n")
+        print(f"\033[1m> {cmd}\033[0m" if i == sel else f"  {cmd}", end=end)
 
 
 def run_command(cmd: str):
     clear()
+    try:
+        _run_tool(cmd)
+    except KeyboardInterrupt:
+        print("\n\nOperation cancelled")
+    except Exception as e:
+        print(f"\nError: {e}")
     
-    if cmd == "Convert to WebM":
+    input("\nPress Enter to continue...")
+
+
+def _run_tool(cmd: str):
+    if cmd == "Convert Video to WebM":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
             p = PathUtils.get_valid_path("File or directory: ")
             quality = int(UserInput.number("Quality percentage (1-100): ", 1, 100))
-            files = [p] if p.is_file() and MediaExtensions.is_video(p) \
-                    else FileScanner.scan_video(p, False)
+            files = FileScanner.scan_video(p, False)
             if files:
                 out = PathUtils.ensure_output_dir(p.parent if p.is_file() else p, "Converted")
                 convert_to_webm(files, quality, out)
             else:
                 print("No video files found.")
 
-    elif cmd == "Change Volume":
+    elif cmd == "Change Audio Volume":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
             p = PathUtils.get_valid_path("File or directory: ")
             inc = UserInput.choice("Volume:", {'1': 'Reduce', '2': 'Increase'}) == '2'
             pct = UserInput.number("Percentage (1-100): ", 1, 100)
-            db = pct if inc else -pct
-            files = [p] if p.is_file() else FileScanner.scan_audio(p, False)
+            files = FileScanner.scan_audio(p, False)
             if files:
                 out = PathUtils.ensure_output_dir(p.parent if p.is_file() else p)
-                adjust_volume(files, db, out)
+                adjust_volume(files, pct if inc else -pct, out)
+            else:
+                print("No audio files found.")
     
-    elif cmd == "Compare Audio":
+    elif cmd == "Compare Audio Spectrograms":
         f1 = PathUtils.get_valid_path("First audio file: ")
         f2 = PathUtils.get_valid_path("Second audio file: ")
         compare_audio_spectrograms(f1, f2)
     
-    elif cmd == "Convert to Opus":
+    elif cmd == "Convert Audio to Opus":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
-            d = PathUtils.get_valid_path("Directory: ")
+            d = PathUtils.get_directory()
             files = FileScanner.scan_audio(d, False)
             if files:
                 lossless = UserInput.yes_no("Lossless source (FLAC/WAV)?")
                 out = PathUtils.ensure_output_dir(d, "Converted")
                 convert_opus(files, lossless, out)
+            else:
+                print("No audio files found.")
     
-    elif cmd == "Extract Frames":
+    elif cmd == "Extract Video Frames":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
@@ -1925,61 +2525,88 @@ def run_command(cmd: str):
             else:
                 print("Error: not a recognised video file.")
 
-    elif cmd == "Generate Album Sections":
-        d = PathUtils.get_valid_path("Directory: ")
+    elif cmd == "Sort Album by Disc":
+        d = PathUtils.get_directory()
         organize_by_disc(d)
     
     elif cmd == "Find HDR Videos":
-        d = PathUtils.get_valid_path("Directory: ")
+        d = PathUtils.get_directory()
         rec = UserInput.yes_no("Recursive?")
         find_hdr_videos(d, rec)
 
-    elif cmd == "Lossless Separator":
-        f = PathUtils.get_valid_path("Lossless album file (.flac/.wav/.ape): ")
-        split_lossless_album(f)
+    elif cmd == "Identify Music":
+        if not shutil.which('fpcalc'):
+            print("Error: fpcalc not found. It is part of Chromaprint (chromaprint or libchromaprint-tools).")
+        else:
+            p = PathUtils.get_valid_path("File or directory: ")
+            files = FileScanner.scan_audio(p, p.is_dir() and UserInput.yes_no("Recursive?"))
+            if files:
+                MusicIdentifier().run(files)
+            else:
+                print("No audio files found.")
+
+    elif cmd == "Split Album by CUE Sheet":
+        if not check_ffmpeg():
+            print("Error: ffmpeg not found")
+        else:
+            f = PathUtils.get_valid_path("Lossless album file (.flac/.wav/.ape): ")
+            split_lossless_album(f)
     
-    elif cmd == "Mass Crop Images":
-        d = PathUtils.get_valid_path("Directory: ")
+    elif cmd == "Crop Image Borders":
+        d = PathUtils.get_directory()
         files = FileScanner.scan_image(d, False)
         if files:
             out = PathUtils.ensure_output_dir(d)
             crop_images(files, out)
+        else:
+            print("No image files found.")
     
-    elif cmd == "Mass Thumbnail":
-        d = PathUtils.get_valid_path("Audio directory: ")
+    elif cmd == "Add Cover Art":
+        d = PathUtils.get_directory("Audio directory: ")
         files = FileScanner.scan_audio(d, False)
         if files:
             thumb = PathUtils.get_valid_path("Thumbnail image: ")
             if MediaExtensions.is_image(thumb):
                 add_thumbnails(files, thumb)
+            else:
+                print("Error: not a recognised image file.")
+        else:
+            print("No audio files found.")
     
-    elif cmd == "Recover Date":
+    elif cmd == "Rename Files by Original Date":
         RecoverDate().run()
 
-    elif cmd == "Remove Audio":
+    elif cmd == "Remove Audio from Videos":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
-            d = PathUtils.get_valid_path("Directory: ")
+            d = PathUtils.get_directory()
             files = FileScanner.scan_video(d, False)
             if files:
                 out = PathUtils.ensure_output_dir(d)
                 remove_video_audio(files, out)
+            else:
+                print("No video files found.")
     
     elif cmd == "Remove Metadata":
-        d = PathUtils.get_valid_path("Directory: ")
+        d = PathUtils.get_directory()
         if UserInput.yes_no("WARNING: Modifies in-place. Continue?"):
             rec = UserInput.yes_no("Recursive?")
             imgs = FileScanner.scan_image(d, rec)
             vids = FileScanner.scan_video(d, rec)
+            if vids and not check_ffmpeg():
+                print("Error: ffmpeg not found, videos are skipped")
+                vids = []
             if imgs or vids:
                 remove_metadata(imgs + vids)
+            else:
+                print("No image or video files found.")
     
-    elif cmd == "Rotate Video":
+    elif cmd == "Rotate Videos":
         if not check_ffmpeg():
             print("Error: ffmpeg not found")
         else:
-            d = PathUtils.get_valid_path("Directory: ")
+            d = PathUtils.get_directory()
             files = FileScanner.scan_video(d, False)
             if files:
                 mode = UserInput.choice("Transform:", {
@@ -1990,15 +2617,18 @@ def run_command(cmd: str):
                 })
                 out = PathUtils.ensure_output_dir(d, "Rotated")
                 rotate_videos(files, mode, out)
+            else:
+                print("No video files found.")
     
-    elif cmd == "Sample Rate Detector":
+    elif cmd == "Detect Playback Sample Rate":
         monitor_sample_rate()
     
-    elif cmd == "Scale Image":
+    elif cmd == "Resize Image":
         f = PathUtils.get_valid_path("Image file: ")
         if MediaExtensions.is_image(f):
             with Image.open(f) as img:
-                print(f"Original: {img.size[0]} x {img.size[1]}")
+                size = ImageOps.exif_transpose(img).size
+                print(f"Original: {size[0]} x {size[1]}")
             mode = UserInput.choice("Mode:", {'1': 'Fit', '2': 'Fill', '3': 'Stretch'})
             mode = {'1': 'fit', '2': 'fill', '3': 'stretch'}[mode]
             if mode == 'fit':
@@ -2014,22 +2644,24 @@ def run_command(cmd: str):
             sz = scale_image(f, out, w, h, mode)
             print(f"Scaled to {sz[0]}x{sz[1]}")
             print(f"Saved: {out}")
+        else:
+            print("Error: not a recognised image file.")
     
-    elif cmd == "Sort by Album":
-        d = PathUtils.get_valid_path("Directory: ")
+    elif cmd == "Sort Music by Album":
+        d = PathUtils.get_directory()
         MusicOrganizer(d).by_album()
     
-    elif cmd == "Sort by Artist":
-        d = PathUtils.get_valid_path("Directory: ")
+    elif cmd == "Sort Music by Artist":
+        d = PathUtils.get_directory()
         rec = UserInput.yes_no("Recursive?")
         MusicOrganizer(d).by_artist(rec)
     
-    elif cmd == "Sort by Genre":
-        d = PathUtils.get_valid_path("Directory: ")
+    elif cmd == "Sort Music by Genre":
+        d = PathUtils.get_directory()
         MusicOrganizer(d).by_genre()
     
-    elif cmd == "Sort by Resolution":
-        d = PathUtils.get_valid_path("Directory: ")
+    elif cmd == "Sort Media by Resolution":
+        d = PathUtils.get_directory()
         organize_by_resolution(d)
     
     elif cmd == "View Metadata":
@@ -2037,7 +2669,7 @@ def run_command(cmd: str):
         if p.is_file():
             view_metadata(p)
         else:
-            files = FileScanner.scan_audio(p, False) + FileScanner.scan_video(p, False)
+            files = FileScanner.scan(p, MediaExtensions.AUDIO | MediaExtensions.VIDEO | MediaExtensions.IMAGE)
             for f in files[:10]:  # Limit to first 10
                 view_metadata(f)
             if len(files) > 10:
@@ -2047,32 +2679,34 @@ def run_command(cmd: str):
         clear()
         print("\n\033[1mExiting\033[0m")
         sys.exit(0)
-    
-    input("\nPress Enter to continue...")
 
 
 def main():
+    if not sys.stdin.isatty():
+        sys.exit("Error: Media Tools needs an interactive terminal")
+    
     cmds = [
-        "Change Volume",
-        "Compare Audio",
-        "Convert to Opus",
-        "Convert to WebM",
-        "Extract Frames",
+        "Add Cover Art",
+        "Change Audio Volume",
+        "Compare Audio Spectrograms",
+        "Convert Audio to Opus",
+        "Convert Video to WebM",
+        "Crop Image Borders",
+        "Detect Playback Sample Rate",
+        "Extract Video Frames",
         "Find HDR Videos",
-        "Generate Album Sections",
-        "Lossless Separator",
-        "Mass Crop Images",
-        "Mass Thumbnail",
-        "Recover Date",
-        "Remove Audio",
+        "Identify Music",
+        "Remove Audio from Videos",
         "Remove Metadata",
-        "Rotate Video",
-        "Sample Rate Detector",
-        "Scale Image",
-        "Sort by Album",
-        "Sort by Artist",
-        "Sort by Genre",
-        "Sort by Resolution",
+        "Rename Files by Original Date",
+        "Resize Image",
+        "Rotate Videos",
+        "Sort Album by Disc",
+        "Sort Media by Resolution",
+        "Sort Music by Album",
+        "Sort Music by Artist",
+        "Sort Music by Genre",
+        "Split Album by CUE Sheet",
         "View Metadata",
         "Quit"
     ]
