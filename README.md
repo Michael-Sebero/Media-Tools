@@ -35,6 +35,9 @@ This converts video files in a given directory to `.webm` (VP9/Opus) in a separa
 ## Crop Image Borders
 This crops the single-coloured borders of images in a given directory and saves the results to an output folder.
 
+## Detect Mono and Stereo Music
+This recursively scans a directory for music and lists each song as stereo or mono. Stereo files are decoded to check their sound: a song is listed separately as mono sound in a stereo file if both channels carry the same recording or one of them is silent. Files are not changed.
+
 ## Detect Playback Sample Rate
 This detects the sample rate of audio which is playing.
 

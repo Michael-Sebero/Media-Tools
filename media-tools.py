@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict
 
@@ -2444,6 +2445,81 @@ class MusicIdentifier:
 
 
 # ============================================================================
+# TOOL 22: DETECT MONO AND STEREO MUSIC
+# ============================================================================
+
+# Two channels count as one sound if what sets them apart is at least 40 dB quieter than the rest
+MONO_LIMIT = 1e-4
+
+
+def _channel_type(filepath: Path) -> str:
+    import numpy as np
+
+    info = ffprobe(filepath, 'stream=channels,sample_rate:format=duration', '-select_streams', 'a:0')
+    stream = next(iter(info.get('streams', [])), {})
+    channels = int(stream.get('channels', 0))
+    if channels == 0:
+        raise RuntimeError("no audio found")
+    if channels != 2:
+        return "Mono" if channels == 1 else "More than 2 channels"
+
+    samples_left = float(info.get('format', {}).get('duration', 'inf')) * int(stream['sample_rate'])
+    power, second, main = np.zeros((2, 2)), None, None
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+            ['ffmpeg', '-nostdin', '-v', 'error', '-i', str(filepath), '-map', '0:a:0', '-f', 'f32le', '-'],
+            stdout=subprocess.PIPE, stderr=log) as decoder:
+        while chunk := decoder.stdout.read(1 << 20):
+            samples = np.frombuffer(chunk, '<f4').reshape(-1, 2).astype(float)
+            power += samples.T @ samples
+            samples_left -= len(samples)
+            # The smaller eigenvalue is 0 if the channels differ only in volume or polarity, or if one is silent
+            second, main = np.linalg.eigvalsh(power)
+            # Stop once the rest of the song, even at full volume, could not change the result
+            if second > MONO_LIMIT * (main + 2 * max(samples_left, 0)):
+                decoder.kill()
+                return "Stereo"
+        if decoder.wait() != 0 or main is None:
+            log.seek(0)
+            errors = log.read().decode(errors='replace').strip().splitlines()
+            raise RuntimeError(errors[-1] if errors else "no audio could be decoded")
+    return "Stereo" if second > MONO_LIMIT * main else "Mono sound in a stereo file"
+
+
+def detect_mono_stereo(directory: Path):
+    if not _is_installed("numpy"):
+        print("Error: numpy not installed.")
+        print("Install: pip install numpy --break-system-packages")
+        return
+
+    files = FileScanner.scan_audio(directory, True)
+    if not files:
+        print("No audio files found.")
+        return
+
+    groups = {"Stereo": [], "Mono": [], "Mono sound in a stereo file": [], "More than 2 channels": [], "Could not be read": []}
+    pool = ThreadPoolExecutor(4)
+    try:
+        jobs = [pool.submit(_channel_type, f) for f in files]
+        for i, (f, job) in enumerate(zip(files, jobs), 1):
+            print(f"\rChecking {i}/{len(files)}...", end='', flush=True)
+            # A name that is not valid UTF-8 cannot be printed as it is
+            name = str(f.relative_to(directory)).encode(errors='replace').decode()
+            try:
+                groups[job.result()].append(name)
+            except Exception as e:
+                groups["Could not be read"].append(f"{name}: {e}")
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+    print(f"\r{'':40}\r", end='')
+    for title, names in groups.items():
+        if names:
+            print(f"\033[1m{title} ({len(names)})\033[0m")
+            print(*(f"  {name}" for name in names), sep='\n', end='\n\n')
+    print(f"{len(files)} songs: " + ", ".join(f"{len(n)} {t[0].lower()}{t[1:]}" for t, n in groups.items() if n))
+
+
+# ============================================================================
 # MAIN MENU
 # ============================================================================
 
@@ -2620,6 +2696,12 @@ def _run_tool(cmd: str):
             else:
                 print("No video files found.")
     
+    elif cmd == "Detect Mono and Stereo Music":
+        if not check_ffmpeg():
+            print("Error: ffmpeg not found")
+        else:
+            detect_mono_stereo(PathUtils.get_directory())
+
     elif cmd == "Detect Playback Sample Rate":
         monitor_sample_rate()
     
@@ -2692,6 +2774,7 @@ def main():
         "Convert Audio to Opus",
         "Convert Video to WebM",
         "Crop Image Borders",
+        "Detect Mono and Stereo Music",
         "Detect Playback Sample Rate",
         "Extract Video Frames",
         "Find HDR Videos",
